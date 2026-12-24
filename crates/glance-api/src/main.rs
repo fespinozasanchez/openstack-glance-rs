@@ -13,7 +13,9 @@ use glance_config::GlanceConfig;
 use glance_db::GlanceStore;
 use glance_notify::LoggingPublisher;
 use glance_policy::PolicyEnforcer;
-use glance_store::{FileStore, HttpStore, RbdCliStore, StoreRegistry};
+use glance_store::{
+    CinderStore, FileStore, HttpStore, RbdCliStore, S3Store, StoreRegistry, SwiftStore,
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -38,30 +40,95 @@ fn build_store_registry(cfg: &GlanceConfig) -> StoreRegistry {
     }
 
     for (name, kind) in &cfg.enabled_backends {
+        let section = cfg.backend_configs.get(&name.to_ascii_lowercase());
+        let opt = |key: &str| -> Option<String> {
+            section
+                .and_then(|m| m.get(key))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let opt_bool = |key: &str| -> bool {
+            opt(key)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .unwrap_or(false)
+        };
+        let opt_u64 = |key: &str| -> Option<u64> { opt(key).and_then(|v| v.parse::<u64>().ok()) };
+
         match kind.as_str() {
             "file" => {
-                registry.register(Arc::new(FileStore::new(
-                    name,
-                    &cfg.filesystem_store_datadir,
-                )));
+                let datadir = opt("filesystem_store_datadir")
+                    .unwrap_or_else(|| cfg.filesystem_store_datadir.clone());
+                registry.register(Arc::new(FileStore::new(name, datadir)));
             }
-            "http" => {
-                if let Ok(http) = HttpStore::new(name) {
-                    registry.register(Arc::new(http));
+            "http" => match HttpStore::new(name) {
+                Ok(http) => registry.register(Arc::new(http)),
+                Err(err) => {
+                    tracing::warn!(backend = %name, error = %err, "failed to initialize http store");
                 }
-            }
+            },
             "rbd" => {
-                let conf_path = if cfg.rbd_store_ceph_conf.is_empty() {
+                let pool = opt("rbd_store_pool").unwrap_or_else(|| cfg.rbd_store_pool.clone());
+                let user = opt("rbd_store_user").or_else(|| cfg.rbd_store_user.clone());
+                let conf_str = opt("rbd_store_ceph_conf")
+                    .unwrap_or_else(|| cfg.rbd_store_ceph_conf.clone());
+                let conf_path = if conf_str.is_empty() {
                     None
                 } else {
-                    Some(PathBuf::from(&cfg.rbd_store_ceph_conf))
+                    Some(PathBuf::from(conf_str))
                 };
-                registry.register(Arc::new(RbdCliStore::new(
+                registry.register(Arc::new(RbdCliStore::new(name, pool, user, conf_path)));
+            }
+            "cinder" => match CinderStore::new(
+                name,
+                opt("cinder_endpoint"),
+                opt("cinder_volume_type"),
+                opt_bool("cinder_use_multipath"),
+                opt("cinder_catalog_info"),
+                opt("cinder_ca_certificates_file").or_else(|| opt("ca_file")),
+                opt("cinder_auth_token"),
+            ) {
+                Ok(store) => registry.register(Arc::new(store)),
+                Err(err) => {
+                    tracing::warn!(backend = %name, error = %err, "failed to initialize cinder store");
+                }
+            },
+            "swift" => {
+                let container = opt("swift_store_container").unwrap_or_else(|| "glance".to_string());
+                match SwiftStore::new(
                     name,
-                    &cfg.rbd_store_pool,
-                    cfg.rbd_store_user.clone(),
-                    conf_path,
-                )));
+                    opt("swift_store_endpoint").or_else(|| opt("endpoint")),
+                    container,
+                    opt("swift_store_auth_address"),
+                    opt("swift_store_user"),
+                    opt("swift_store_key"),
+                    opt_bool("swift_store_multi_tenant"),
+                    opt("swift_store_cacert").or_else(|| opt("ca_file")),
+                    opt("swift_store_auth_token"),
+                ) {
+                    Ok(store) => registry.register(Arc::new(store)),
+                    Err(err) => {
+                        tracing::warn!(backend = %name, error = %err, "failed to initialize swift store");
+                    }
+                }
+            }
+            "s3" => {
+                let bucket = opt("s3_store_bucket").unwrap_or_else(|| "glance".to_string());
+                match S3Store::new(
+                    name,
+                    opt("s3_store_host").or_else(|| opt("endpoint")),
+                    bucket,
+                    opt("s3_store_access_key"),
+                    opt("s3_store_secret_key"),
+                    opt("s3_store_region").or_else(|| opt("s3_store_region_name")),
+                    opt_u64("s3_store_large_object_size"),
+                    opt_u64("s3_store_large_object_chunk_size"),
+                    opt("s3_store_cacert").or_else(|| opt("ca_file")),
+                ) {
+                    Ok(store) => registry.register(Arc::new(store)),
+                    Err(err) => {
+                        tracing::warn!(backend = %name, error = %err, "failed to initialize s3 store");
+                    }
+                }
             }
             other => {
                 tracing::warn!(backend = %name, kind = %other, "skipping unsupported store backend");

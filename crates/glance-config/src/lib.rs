@@ -4,7 +4,7 @@
 //! with OpenStack `glance-api.conf` files, along with `GLANCE_*` environment
 //! variable overrides and validation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -74,6 +74,27 @@ pub enum ConfigError {
     Validation(String),
 }
 
+/// Key-value options parsed from a per-backend INI section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendOptions {
+    /// Lowercase option keys mapped to their last configured value.
+    pub values: BTreeMap<String, String>,
+}
+
+impl BackendOptions {
+    /// Construct a `BackendOptions` wrapper from a map of key-value pairs.
+    pub fn new(values: BTreeMap<String, String>) -> Self {
+        Self { values }
+    }
+
+    /// Look up an option value case-insensitively.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.values
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
+
 /// Complete runtime configuration for `glance-rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlanceConfig {
@@ -101,6 +122,8 @@ pub struct GlanceConfig {
     pub cors_allowed_origins: Vec<String>,
     /// Enabled storage backends as `(name, backend_type)` pairs.
     pub enabled_backends: Vec<(String, String)>,
+    /// Per-backend INI configuration sections keyed by lowercase backend name.
+    pub backend_configs: BTreeMap<String, BTreeMap<String, String>>,
     /// Default storage backend name.
     pub default_backend: String,
     /// Directory backing the filesystem image store.
@@ -148,6 +171,7 @@ impl Default for GlanceConfig {
             tls_key_file: None,
             cors_allowed_origins: Vec::new(),
             enabled_backends: Vec::new(),
+            backend_configs: BTreeMap::new(),
             default_backend: DEFAULT_BACKEND.to_string(),
             filesystem_store_datadir: DEFAULT_FILESYSTEM_STORE_DATADIR.to_string(),
             staging_dir: DEFAULT_STAGING_DIR.to_string(),
@@ -300,6 +324,20 @@ impl GlanceConfig {
         // [os_glance_tasks_store]
         if let Some(v) = get_last(&sections, "os_glance_tasks_store", "filesystem_store_datadir") {
             cfg.tasks_work_dir = v;
+        }
+
+        // Per-backend [<backend>] sections referenced by enabled_backends
+        for (backend_name, _kind) in &cfg.enabled_backends {
+            let section_key = backend_name.to_ascii_lowercase();
+            if let Some(entries) = sections.get(&section_key) {
+                let mut map = BTreeMap::new();
+                for (k, vals) in entries {
+                    if let Some(last) = vals.last() {
+                        map.insert(k.clone(), last.clone());
+                    }
+                }
+                cfg.backend_configs.insert(section_key, map);
+            }
         }
 
         Ok(cfg)

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 
-use glance_config::{ConfigError, GlanceConfig};
+use glance_config::{BackendOptions, ConfigError, GlanceConfig};
 
 #[test]
 fn defaults_match_expected_values() {
@@ -214,4 +214,56 @@ fn loads_from_file_and_validates_errors() {
         zero_pool.validate(),
         Err(ConfigError::Validation(_))
     ));
+}
+
+#[test]
+fn parses_per_backend_sections_for_enabled_backends() {
+    let ini = r#"
+        [DEFAULT]
+        enabled_backends = fast_rbd:rbd, blk:cinder, obj_swift:swift, obj_s3:s3, local:file
+
+        [fast_rbd]
+        RBD_STORE_POOL = nvme_images
+        rbd_store_user = glance
+
+        [blk]
+        cinder_endpoint = https://volume.example.invalid/v3/project-1
+        CINDER_VOLUME_TYPE = ssd
+        cinder_use_multipath = true
+
+        [obj_swift]
+        swift_store_container = glance_images
+        swift_store_endpoint = https://object.example.invalid/v1/AUTH_proj
+
+        [obj_s3]
+        s3_store_host = https://s3.example.invalid
+        s3_store_bucket = glance-bucket
+        s3_store_region = eu-west-1
+
+        [unrelated_section]
+        should_not_appear = yes
+    "#;
+
+    let cfg = GlanceConfig::from_str_ini(ini).expect("valid ini");
+    assert_eq!(cfg.backend_configs.len(), 4);
+    assert!(!cfg.backend_configs.contains_key("unrelated_section"));
+
+    let rbd_opts = BackendOptions::new(cfg.backend_configs["fast_rbd"].clone());
+    assert_eq!(rbd_opts.get("rbd_store_pool"), Some("nvme_images"));
+    assert_eq!(rbd_opts.get("RBD_STORE_USER"), Some("glance"));
+
+    let cinder_opts = BackendOptions::new(cfg.backend_configs["blk"].clone());
+    assert_eq!(
+        cinder_opts.get("cinder_endpoint"),
+        Some("https://volume.example.invalid/v3/project-1")
+    );
+    assert_eq!(cinder_opts.get("cinder_volume_type"), Some("ssd"));
+    assert_eq!(cinder_opts.get("cinder_use_multipath"), Some("true"));
+
+    let swift_opts = BackendOptions::new(cfg.backend_configs["obj_swift"].clone());
+    assert_eq!(swift_opts.get("swift_store_container"), Some("glance_images"));
+
+    let s3_opts = BackendOptions::new(cfg.backend_configs["obj_s3"].clone());
+    assert_eq!(s3_opts.get("s3_store_bucket"), Some("glance-bucket"));
+    assert_eq!(s3_opts.get("s3_store_region"), Some("eu-west-1"));
 }

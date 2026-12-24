@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use glance_store::{
-    FileStore, HttpStore, ImageStore, MemoryStore, RbdCliStore, StoreError, StoreRegistry,
-    compute_hashes,
+    CinderStore, FileStore, HttpStore, ImageStore, MemoryStore, RbdCliStore, S3Store, StoreError,
+    StoreRegistry, SwiftStore, compute_hashes, sign_s3_v4_headers,
 };
 
 #[test]
@@ -145,7 +145,7 @@ fn store_registry_dispatches_by_uri_and_lists_stores() {
     assert_eq!(registry.by_uri("file:///tmp/glance-unused/1").unwrap().name(), "file-b");
     assert_eq!(registry.by_uri("https://example.invalid/1").unwrap().name(), "http-c");
     assert!(matches!(
-        registry.by_uri("swift://container/obj"),
+        registry.by_uri("ftp://container/obj"),
         Err(StoreError::Unsupported(_))
     ));
 
@@ -158,4 +158,218 @@ fn store_registry_dispatches_by_uri_and_lists_stores() {
             ("mem-a".to_string(), "memory".to_string()),
         ]
     );
+}
+
+#[test]
+fn parses_cinder_swift_and_s3_uris() {
+    assert_eq!(
+        CinderStore::parse_uri("cinder://vol-123").unwrap(),
+        "vol-123"
+    );
+    assert_eq!(
+        CinderStore::parse_uri("cinder://store-a/vol-456").unwrap(),
+        "vol-456"
+    );
+    assert!(matches!(
+        CinderStore::parse_uri("cinder://a/b/c"),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        CinderStore::parse_uri("cinder://../escape"),
+        Err(StoreError::Invalid(_))
+    ));
+
+    assert_eq!(
+        SwiftStore::parse_uri("swift://images/obj-1").unwrap(),
+        ("images".to_string(), "obj-1".to_string())
+    );
+    assert_eq!(
+        SwiftStore::parse_uri("swift+http://swift.example.invalid/v1/AUTH_1/images/obj-2")
+            .unwrap(),
+        ("images".to_string(), "obj-2".to_string())
+    );
+    assert_eq!(
+        SwiftStore::parse_uri("swift+https://swift.example.invalid/v1/AUTH_1/images/obj-3")
+            .unwrap(),
+        ("images".to_string(), "obj-3".to_string())
+    );
+    assert_eq!(
+        SwiftStore::parse_uri("swift+config://ref1/images/obj-4").unwrap(),
+        ("images".to_string(), "obj-4".to_string())
+    );
+    assert!(matches!(
+        SwiftStore::parse_uri("swift://images/../escape"),
+        Err(StoreError::Invalid(_))
+    ));
+
+    assert_eq!(
+        S3Store::parse_uri("s3://my-bucket/img-1").unwrap(),
+        ("my-bucket".to_string(), "img-1".to_string())
+    );
+    assert_eq!(
+        S3Store::parse_uri("s3+http://s3.example.invalid/my-bucket/prefix/img-2").unwrap(),
+        ("my-bucket".to_string(), "prefix/img-2".to_string())
+    );
+    assert_eq!(
+        S3Store::parse_uri("s3+https://s3.example.invalid/my-bucket/img-3").unwrap(),
+        ("my-bucket".to_string(), "img-3".to_string())
+    );
+    assert!(matches!(
+        S3Store::parse_uri("s3://my-bucket/../escape"),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn store_registry_dispatches_all_six_official_glance_schemes() {
+    let mut registry = StoreRegistry::new();
+    registry.register(Arc::new(FileStore::new("file-s", "/tmp/glance-unused")));
+    registry.register(Arc::new(HttpStore::new("http-s").unwrap()));
+    registry.register(Arc::new(RbdCliStore::new("rbd-s", "images", None, None)));
+    registry.register(Arc::new(
+        CinderStore::new("cinder-s", None, None, false, None, None, None).unwrap(),
+    ));
+    registry.register(Arc::new(
+        SwiftStore::new("swift-s", None, "glance", None, None, None, false, None, None).unwrap(),
+    ));
+    registry.register(Arc::new(
+        S3Store::new("s3-s", None, "glance", None, None, None, None, None, None).unwrap(),
+    ));
+
+    assert_eq!(
+        registry.by_uri("file:///tmp/glance-unused/1").unwrap().name(),
+        "file-s"
+    );
+    assert_eq!(
+        registry.by_uri("http://example.invalid/1").unwrap().name(),
+        "http-s"
+    );
+    assert_eq!(
+        registry.by_uri("https://example.invalid/1").unwrap().name(),
+        "http-s"
+    );
+    assert_eq!(
+        registry.by_uri("rbd://images/1").unwrap().name(),
+        "rbd-s"
+    );
+    assert_eq!(
+        registry.by_uri("cinder://vol-1").unwrap().name(),
+        "cinder-s"
+    );
+    assert_eq!(
+        registry.by_uri("swift://glance/1").unwrap().name(),
+        "swift-s"
+    );
+    assert_eq!(
+        registry
+            .by_uri("swift+http://swift.example.invalid/v1/a/glance/1")
+            .unwrap()
+            .name(),
+        "swift-s"
+    );
+    assert_eq!(
+        registry
+            .by_uri("swift+https://swift.example.invalid/v1/a/glance/1")
+            .unwrap()
+            .name(),
+        "swift-s"
+    );
+    assert_eq!(
+        registry.by_uri("swift+config://ref/glance/1").unwrap().name(),
+        "swift-s"
+    );
+    assert_eq!(
+        registry.by_uri("s3://glance/1").unwrap().name(),
+        "s3-s"
+    );
+    assert_eq!(
+        registry
+            .by_uri("s3+http://s3.example.invalid/glance/1")
+            .unwrap()
+            .name(),
+        "s3-s"
+    );
+    assert_eq!(
+        registry
+            .by_uri("s3+https://s3.example.invalid/glance/1")
+            .unwrap()
+            .name(),
+        "s3-s"
+    );
+}
+
+#[test]
+fn sign_s3_v4_headers_is_deterministic_and_formatted() {
+    let h1 = sign_s3_v4_headers(
+        "PUT",
+        "s3.example.invalid",
+        "/glance-bucket/img-1",
+        "",
+        b"payload",
+        "test-access-id",
+        "test-secret-value",
+        "us-east-1",
+        "20261224T000000Z",
+    );
+    let h2 = sign_s3_v4_headers(
+        "PUT",
+        "s3.example.invalid",
+        "/glance-bucket/img-1",
+        "",
+        b"payload",
+        "test-access-id",
+        "test-secret-value",
+        "us-east-1",
+        "20261224T000000Z",
+    );
+    assert_eq!(h1, h2);
+
+    let auth = h1
+        .iter()
+        .find(|(k, _)| k == "Authorization")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(auth.starts_with(
+        "AWS4-HMAC-SHA256 Credential=test-access-id/20261224/us-east-1/s3/aws4_request, "
+    ));
+    assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="));
+    let sig = auth.rsplit("Signature=").next().unwrap();
+    assert_eq!(sig.len(), 64);
+    assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[tokio::test]
+async fn unconfigured_cinder_swift_and_s3_return_unsupported() {
+    let cinder = CinderStore::new("cinder", None, None, false, None, None, None).unwrap();
+    assert!(matches!(
+        cinder.get_size("cinder://vol-1").await,
+        Err(StoreError::Unsupported(_))
+    ));
+    assert!(matches!(
+        cinder.delete("cinder://vol-1").await,
+        Err(StoreError::Unsupported(_))
+    ));
+
+    let swift =
+        SwiftStore::new("swift", None, "glance", None, None, None, false, None, None).unwrap();
+    assert!(matches!(
+        swift
+            .put("img-1", Bytes::from_static(b"data"), "sha256")
+            .await,
+        Err(StoreError::Unsupported(_))
+    ));
+    assert!(matches!(
+        swift.get("swift://glance/img-1").await,
+        Err(StoreError::Unsupported(_))
+    ));
+
+    let s3 = S3Store::new("s3", None, "glance", None, None, None, None, None, None).unwrap();
+    assert!(matches!(
+        s3.put("img-1", Bytes::from_static(b"data"), "sha256").await,
+        Err(StoreError::Unsupported(_))
+    ));
+    assert!(matches!(
+        s3.get("s3://glance/img-1").await,
+        Err(StoreError::Unsupported(_))
+    ));
 }

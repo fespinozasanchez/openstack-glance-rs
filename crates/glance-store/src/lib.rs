@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::Utc;
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Sha384, Sha512};
@@ -12,6 +13,129 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::RwLock;
+
+/// Number of bytes in 1 GiB (used to convert Cinder volume sizes).
+const BYTES_PER_GIB: u64 = 1_073_741_824;
+/// Default AWS region for S3 Signature Version 4 signing.
+pub const DEFAULT_S3_REGION: &str = "us-east-1";
+/// Default S3 multipart threshold (100 MiB).
+pub const DEFAULT_S3_LARGE_OBJECT_SIZE: u64 = 100 * 1024 * 1024;
+/// Default S3 multipart chunk size (10 MiB).
+pub const DEFAULT_S3_LARGE_OBJECT_CHUNK_SIZE: u64 = 10 * 1024 * 1024;
+
+fn build_http_client(ca_file: Option<&str>) -> Result<reqwest::Client, StoreError> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(path) = ca_file.filter(|s| !s.trim().is_empty()) {
+        let pem = std::fs::read(path)
+            .map_err(|e| StoreError::Io(format!("failed to read CA file '{path}': {e}")))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|e| StoreError::Invalid(format!("invalid PEM CA file '{path}': {e}")))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|e| StoreError::Io(format!("failed to build HTTP client: {e}")))
+}
+
+/// Pure-`sha2` RFC 2104 HMAC-SHA256 implementation.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
+/// Compute AWS Signature Version 4 (`AWS4-HMAC-SHA256`) headers for an S3 request.
+///
+/// `amz_date` must be formatted as `YYYYMMDDTHHMMSSZ` (e.g. `20261224T000000Z`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_v4_headers(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    query: &str,
+    payload: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    amz_date: &str,
+) -> Vec<(String, String)> {
+    let date_stamp = if amz_date.len() >= 8 {
+        &amz_date[..8]
+    } else {
+        amz_date
+    };
+    let payload_hash = hex::encode(Sha256::digest(payload));
+    let canonical_headers = format!(
+        "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    );
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
+
+    let k_secret = format!("AWS4{secret_key}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    vec![
+        ("host".to_string(), host.to_string()),
+        ("x-amz-date".to_string(), amz_date.to_string()),
+        ("x-amz-content-sha256".to_string(), payload_hash),
+        ("Authorization".to_string(), authorization),
+    ]
+}
+
+fn split_endpoint_host_and_path(url: &str) -> (String, String) {
+    let without_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    match without_scheme.find('/') {
+        Some(idx) => (
+            without_scheme[..idx].to_string(),
+            without_scheme[idx..].to_string(),
+        ),
+        None => (without_scheme.to_string(), "/".to_string()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredObject {
@@ -621,6 +745,628 @@ impl ImageStore for RbdCliStore {
     }
 }
 
+/// OpenStack Cinder block-volume image store (`cinder://`).
+pub struct CinderStore {
+    name: String,
+    pub cinder_endpoint: Option<String>,
+    pub cinder_volume_type: Option<String>,
+    pub cinder_use_multipath: bool,
+    pub cinder_catalog_info: Option<String>,
+    pub ca_file: Option<String>,
+    auth_token: Option<String>,
+    client: reqwest::Client,
+}
+
+impl CinderStore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        cinder_endpoint: Option<String>,
+        cinder_volume_type: Option<String>,
+        cinder_use_multipath: bool,
+        cinder_catalog_info: Option<String>,
+        ca_file: Option<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self, StoreError> {
+        let client = build_http_client(ca_file.as_deref())?;
+        Ok(Self {
+            name: name.into(),
+            cinder_endpoint: cinder_endpoint.map(|s| s.trim_end_matches('/').to_string()),
+            cinder_volume_type,
+            cinder_use_multipath,
+            cinder_catalog_info,
+            ca_file,
+            auth_token,
+            client,
+        })
+    }
+
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Parse `cinder://<volume_id>` or `cinder://<store_id>/<volume_id>` URIs.
+    pub fn parse_uri(uri: &str) -> Result<String, StoreError> {
+        let rest = uri
+            .strip_prefix("cinder://")
+            .ok_or_else(|| StoreError::Invalid(format!("expected cinder:// URI, got '{uri}'")))?;
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        let volume_id = match parts.as_slice() {
+            [vol_id] => *vol_id,
+            [store_id, vol_id] => {
+                validate_image_id(store_id)?;
+                *vol_id
+            }
+            _ => {
+                return Err(StoreError::Invalid(format!(
+                    "unrecognized cinder URI format: '{uri}'"
+                )));
+            }
+        };
+        validate_image_id(volume_id)?;
+        Ok(volume_id.to_string())
+    }
+
+    fn require_endpoint(&self) -> Result<&str, StoreError> {
+        self.cinder_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                StoreError::Unsupported(
+                    "cinder_endpoint is not configured for cinder store".into(),
+                )
+            })
+    }
+}
+
+#[async_trait]
+impl ImageStore for CinderStore {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn store_type(&self) -> &str {
+        "cinder"
+    }
+
+    async fn put(
+        &self,
+        image_id: &str,
+        _data: Bytes,
+        _hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        let _ = self.require_endpoint()?;
+        Err(StoreError::Unsupported(
+            "cinder store requires direct block volume attachment for put".into(),
+        ))
+    }
+
+    async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let _vol_id = Self::parse_uri(uri)?;
+        let _ = self.require_endpoint()?;
+        Err(StoreError::Unsupported(
+            "cinder store requires direct block volume attachment for get".into(),
+        ))
+    }
+
+    async fn delete(&self, uri: &str) -> Result<(), StoreError> {
+        let vol_id = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/volumes/{vol_id}");
+        let mut req = self.client.delete(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("cinder DELETE failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "cinder DELETE returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
+        let vol_id = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/volumes/{vol_id}");
+        let mut req = self.client.get(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("cinder GET volume failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "cinder GET volume returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| StoreError::Io(format!("invalid cinder JSON for '{uri}': {e}")))?;
+        let size_gib = body
+            .get("volume")
+            .and_then(|v| v.get("size"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                StoreError::Io(format!("missing volume.size in cinder response for '{uri}'"))
+            })?;
+        Ok(size_gib.saturating_mul(BYTES_PER_GIB))
+    }
+}
+
+/// OpenStack Swift object image store (`swift://`, `swift+http://`, `swift+https://`, `swift+config://`).
+pub struct SwiftStore {
+    name: String,
+    pub endpoint: Option<String>,
+    pub container: String,
+    pub auth_address: Option<String>,
+    pub user: Option<String>,
+    pub key: Option<String>,
+    pub multi_tenant: bool,
+    pub ca_file: Option<String>,
+    auth_token: Option<String>,
+    client: reqwest::Client,
+}
+
+impl SwiftStore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        endpoint: Option<String>,
+        container: impl Into<String>,
+        auth_address: Option<String>,
+        user: Option<String>,
+        key: Option<String>,
+        multi_tenant: bool,
+        ca_file: Option<String>,
+        auth_token: Option<String>,
+    ) -> Result<Self, StoreError> {
+        let client = build_http_client(ca_file.as_deref())?;
+        Ok(Self {
+            name: name.into(),
+            endpoint: endpoint.map(|s| s.trim_end_matches('/').to_string()),
+            container: container.into(),
+            auth_address,
+            user,
+            key,
+            multi_tenant,
+            ca_file,
+            auth_token,
+            client,
+        })
+    }
+
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Parse `swift://`, `swift+http://`, `swift+https://`, or `swift+config://` URIs
+    /// into `(container, object_id)`.
+    pub fn parse_uri(uri: &str) -> Result<(String, String), StoreError> {
+        let rest = uri
+            .strip_prefix("swift://")
+            .or_else(|| uri.strip_prefix("swift+http://"))
+            .or_else(|| uri.strip_prefix("swift+https://"))
+            .or_else(|| uri.strip_prefix("swift+config://"))
+            .ok_or_else(|| {
+                StoreError::Invalid(format!(
+                    "expected swift/swift+http/swift+https/swift+config URI, got '{uri}'"
+                ))
+            })?;
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() < 2 {
+            return Err(StoreError::Invalid(format!(
+                "unrecognized swift URI format: '{uri}'"
+            )));
+        }
+        if parts.contains(&"..") {
+            return Err(StoreError::Invalid(format!(
+                "path traversal rejected in swift URI '{uri}'"
+            )));
+        }
+        let container = parts[parts.len() - 2];
+        let object_id = parts[parts.len() - 1];
+        validate_image_id(container)?;
+        validate_image_id(object_id)?;
+        Ok((container.to_string(), object_id.to_string()))
+    }
+
+    fn require_endpoint(&self) -> Result<&str, StoreError> {
+        self.endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                StoreError::Unsupported("swift endpoint is not configured".into())
+            })
+    }
+}
+
+#[async_trait]
+impl ImageStore for SwiftStore {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn store_type(&self) -> &str {
+        "swift"
+    }
+
+    async fn put(
+        &self,
+        image_id: &str,
+        data: Bytes,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        validate_image_id(&self.container)?;
+        let endpoint = self.require_endpoint()?;
+        let (checksum_md5, os_hash_algo, os_hash_value) = compute_hashes(&data, hash_algo);
+        let size = data.len() as u64;
+        let url = format!("{endpoint}/{}/{image_id}", self.container);
+
+        let mut req = self.client.put(&url).body(data);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift PUT failed for '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift PUT returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        Ok(StoredObject {
+            uri: format!("swift://{}/{image_id}", self.container),
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
+
+    async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let (container, object_id) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{container}/{object_id}");
+        let mut req = self.client.get(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift GET failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift GET returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| StoreError::Io(format!("failed to read swift body for '{uri}': {e}")))
+    }
+
+    async fn delete(&self, uri: &str) -> Result<(), StoreError> {
+        let (container, object_id) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{container}/{object_id}");
+        let mut req = self.client.delete(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift DELETE failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift DELETE returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
+        let (container, object_id) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{container}/{object_id}");
+        let mut req = self.client.head(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift HEAD failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift HEAD returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        resp.headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| StoreError::Invalid(format!("missing Content-Length for '{uri}'")))
+    }
+}
+
+/// S3-compatible object image store (`s3://`, `s3+http://`, `s3+https://`) with AWS SigV4 signing.
+pub struct S3Store {
+    name: String,
+    pub endpoint: Option<String>,
+    pub bucket: String,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+    pub region: String,
+    pub large_object_size: u64,
+    pub large_object_chunk_size: u64,
+    pub ca_file: Option<String>,
+    client: reqwest::Client,
+}
+
+impl S3Store {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: impl Into<String>,
+        endpoint: Option<String>,
+        bucket: impl Into<String>,
+        access_key: Option<String>,
+        secret_key: Option<String>,
+        region: Option<String>,
+        large_object_size: Option<u64>,
+        large_object_chunk_size: Option<u64>,
+        ca_file: Option<String>,
+    ) -> Result<Self, StoreError> {
+        let client = build_http_client(ca_file.as_deref())?;
+        Ok(Self {
+            name: name.into(),
+            endpoint: endpoint.map(|s| s.trim_end_matches('/').to_string()),
+            bucket: bucket.into(),
+            access_key,
+            secret_key,
+            region: region
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_S3_REGION.to_string()),
+            large_object_size: large_object_size.unwrap_or(DEFAULT_S3_LARGE_OBJECT_SIZE),
+            large_object_chunk_size: large_object_chunk_size
+                .unwrap_or(DEFAULT_S3_LARGE_OBJECT_CHUNK_SIZE),
+            ca_file,
+            client,
+        })
+    }
+
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Parse `s3://`, `s3+http://`, or `s3+https://` URIs into `(bucket, object_key)`.
+    pub fn parse_uri(uri: &str) -> Result<(String, String), StoreError> {
+        let (has_host, rest) = if let Some(r) = uri.strip_prefix("s3://") {
+            (false, r)
+        } else if let Some(r) = uri.strip_prefix("s3+http://") {
+            (true, r)
+        } else if let Some(r) = uri.strip_prefix("s3+https://") {
+            (true, r)
+        } else {
+            return Err(StoreError::Invalid(format!(
+                "expected s3/s3+http/s3+https URI, got '{uri}'"
+            )));
+        };
+
+        let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.contains(&"..") {
+            return Err(StoreError::Invalid(format!(
+                "path traversal rejected in s3 URI '{uri}'"
+            )));
+        }
+
+        let (bucket, key) = if has_host && parts.len() >= 3 {
+            (parts[1], parts[2..].join("/"))
+        } else if parts.len() >= 2 {
+            (parts[0], parts[1..].join("/"))
+        } else {
+            return Err(StoreError::Invalid(format!(
+                "unrecognized s3 URI format: '{uri}'"
+            )));
+        };
+
+        validate_image_id(bucket)?;
+        if key.is_empty() || key.contains('\0') {
+            return Err(StoreError::Invalid(format!(
+                "invalid object key in s3 URI '{uri}'"
+            )));
+        }
+        Ok((bucket.to_string(), key))
+    }
+
+    fn require_endpoint(&self) -> Result<&str, StoreError> {
+        self.endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                StoreError::Unsupported("s3_store_host endpoint is not configured".into())
+            })
+    }
+
+    fn apply_sigv4(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        method: &str,
+        url: &str,
+        payload: &[u8],
+    ) -> reqwest::RequestBuilder {
+        if let (Some(access_key), Some(secret_key)) =
+            (self.access_key.as_deref(), self.secret_key.as_deref())
+        {
+            let (host, canonical_uri) = split_endpoint_host_and_path(url);
+            let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            for (k, v) in sign_s3_v4_headers(
+                method,
+                &host,
+                &canonical_uri,
+                "",
+                payload,
+                access_key,
+                secret_key,
+                &self.region,
+                &amz_date,
+            ) {
+                req = req.header(k, v);
+            }
+        }
+        req
+    }
+}
+
+#[async_trait]
+impl ImageStore for S3Store {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn store_type(&self) -> &str {
+        "s3"
+    }
+
+    async fn put(
+        &self,
+        image_id: &str,
+        data: Bytes,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        validate_image_id(&self.bucket)?;
+        let endpoint = self.require_endpoint()?;
+        let (checksum_md5, os_hash_algo, os_hash_value) = compute_hashes(&data, hash_algo);
+        let size = data.len() as u64;
+        let url = format!("{endpoint}/{}/{image_id}", self.bucket);
+
+        let req = self.apply_sigv4(self.client.put(&url), "PUT", &url, &data);
+        let resp = req
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 PUT failed for '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 PUT returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        Ok(StoredObject {
+            uri: format!("s3://{}/{image_id}", self.bucket),
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
+
+    async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let (bucket, key) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{bucket}/{key}");
+        let req = self.apply_sigv4(self.client.get(&url), "GET", &url, &[]);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 GET failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 GET returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| StoreError::Io(format!("failed to read s3 body for '{uri}': {e}")))
+    }
+
+    async fn delete(&self, uri: &str) -> Result<(), StoreError> {
+        let (bucket, key) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{bucket}/{key}");
+        let req = self.apply_sigv4(self.client.delete(&url), "DELETE", &url, &[]);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 DELETE failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 DELETE returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
+        let (bucket, key) = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/{bucket}/{key}");
+        let req = self.apply_sigv4(self.client.head(&url), "HEAD", &url, &[]);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 HEAD failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 HEAD returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        resp.headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| StoreError::Invalid(format!("missing Content-Length for '{uri}'")))
+    }
+}
+
 /// Registry dispatching image storage operations across configured backends.
 pub struct StoreRegistry {
     backends: HashMap<String, Arc<dyn ImageStore>>,
@@ -685,6 +1431,8 @@ impl StoreRegistry {
             .ok_or_else(|| StoreError::Invalid(format!("URI missing scheme: '{uri}'")))?;
         let target_type = match scheme {
             "https" => "http",
+            "swift+http" | "swift+https" | "swift+config" => "swift",
+            "s3+http" | "s3+https" => "s3",
             other => other,
         };
 
