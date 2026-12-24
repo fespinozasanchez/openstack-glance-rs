@@ -1,0 +1,413 @@
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+use sqlx::{MySql, MySqlPool, QueryBuilder};
+
+use crate::error::DbError;
+use crate::models::{
+    ImageFilters, ImagePropertyRow, ImageRow, ImageView, LocationView, NewImage, UpdateImage,
+};
+
+async fn hydrate_image(pool: &MySqlPool, row: ImageRow) -> Result<ImageView, DbError> {
+    let props: Vec<ImagePropertyRow> = sqlx::query_as(
+        "SELECT id, image_id, name, value, created_at, updated_at, deleted_at, deleted \
+         FROM image_properties WHERE image_id = ? AND deleted = 0 ORDER BY name ASC",
+    )
+    .bind(&row.id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut properties = BTreeMap::new();
+    for p in props {
+        if let Some(v) = p.value {
+            properties.insert(p.name, v);
+        }
+    }
+
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM image_tags WHERE image_id = ? AND deleted = 0 ORDER BY value ASC",
+    )
+    .bind(&row.id)
+    .fetch_all(pool)
+    .await?;
+
+    let locations: Vec<LocationView> = sqlx::query_as(
+        "SELECT id, image_id, value, created_at, updated_at, deleted_at, deleted, meta_data, status \
+         FROM image_locations WHERE image_id = ? AND deleted = 0 ORDER BY id ASC",
+    )
+    .bind(&row.id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(ImageView::from_row(row, properties, tags, locations))
+}
+
+pub async fn list_images(
+    pool: &MySqlPool,
+    filters: &ImageFilters,
+) -> Result<Vec<ImageView>, DbError> {
+    let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
+        "SELECT i.id, i.name, i.size, i.status, i.created_at, i.updated_at, i.deleted_at, \
+         i.deleted, i.disk_format, i.container_format, i.checksum, i.owner, i.min_disk, \
+         i.min_ram, i.protected, i.virtual_size, i.visibility, i.os_hidden, \
+         i.os_hash_algo, i.os_hash_value FROM images i WHERE 1=1",
+    );
+
+    if !filters.show_deleted {
+        qb.push(" AND i.deleted = 0");
+    }
+    if let Some(name) = &filters.name {
+        qb.push(" AND i.name = ").push_bind(name);
+    }
+    if let Some(status) = &filters.status {
+        qb.push(" AND i.status = ").push_bind(status);
+    }
+    if let Some(owner) = &filters.owner {
+        qb.push(" AND i.owner = ").push_bind(owner);
+    }
+    if let Some(vis) = &filters.visibility {
+        qb.push(" AND i.visibility = ").push_bind(vis);
+    }
+    if let Some(df) = &filters.disk_format {
+        qb.push(" AND i.disk_format = ").push_bind(df);
+    }
+    if let Some(cf) = &filters.container_format {
+        qb.push(" AND i.container_format = ").push_bind(cf);
+    }
+    if let Some(hidden) = filters.os_hidden {
+        qb.push(" AND i.os_hidden = ").push_bind(hidden);
+    }
+    if let Some(tag) = &filters.tag {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM image_tags t WHERE t.image_id = i.id AND t.deleted = 0 AND t.value = ",
+        )
+        .push_bind(tag)
+        .push(")");
+    }
+    if let Some(member_id) = &filters.member_id {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM image_members m WHERE m.image_id = i.id AND m.deleted = 0 AND m.member = ",
+        )
+        .push_bind(member_id)
+        .push(")");
+    }
+    if let Some(marker) = &filters.marker {
+        qb.push(" AND i.id > ").push_bind(marker);
+    }
+
+    let sort_col = match filters.sort_key.as_deref() {
+        Some("name") => "i.name",
+        Some("status") => "i.status",
+        Some("size") => "i.size",
+        Some("updated_at") => "i.updated_at",
+        Some("disk_format") => "i.disk_format",
+        Some("container_format") => "i.container_format",
+        Some("id") => "i.id",
+        _ => "i.created_at",
+    };
+    let sort_dir = match filters.sort_dir.as_deref() {
+        Some("asc") | Some("ASC") => "ASC",
+        _ => "DESC",
+    };
+    qb.push(" ORDER BY ")
+        .push(sort_col)
+        .push(" ")
+        .push(sort_dir)
+        .push(", i.id ASC");
+
+    if let Some(limit) = filters.limit {
+        qb.push(" LIMIT ").push_bind(limit.max(0));
+    }
+
+    let rows: Vec<ImageRow> = qb.build_query_as().fetch_all(pool).await?;
+    let mut views = Vec::with_capacity(rows.len());
+    for row in rows {
+        views.push(hydrate_image(pool, row).await?);
+    }
+    Ok(views)
+}
+
+pub async fn get_image(pool: &MySqlPool, image_id: &str) -> Result<ImageView, DbError> {
+    let row: Option<ImageRow> = sqlx::query_as(
+        "SELECT id, name, size, status, created_at, updated_at, deleted_at, deleted, \
+         disk_format, container_format, checksum, owner, min_disk, min_ram, protected, \
+         virtual_size, visibility, os_hidden, os_hash_algo, os_hash_value \
+         FROM images WHERE id = ? AND deleted = 0",
+    )
+    .bind(image_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let row = row.ok_or_else(|| DbError::NotFound(format!("image '{image_id}'")))?;
+    hydrate_image(pool, row).await
+}
+
+pub async fn create_image(pool: &MySqlPool, new_img: &NewImage) -> Result<ImageView, DbError> {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "INSERT INTO images (id, name, size, status, created_at, updated_at, deleted, \
+         disk_format, container_format, checksum, owner, min_disk, min_ram, protected, \
+         virtual_size, visibility, os_hidden, os_hash_algo, os_hash_value) \
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&new_img.id)
+    .bind(&new_img.name)
+    .bind(new_img.size)
+    .bind(&new_img.status)
+    .bind(now)
+    .bind(now)
+    .bind(&new_img.disk_format)
+    .bind(&new_img.container_format)
+    .bind(&new_img.checksum)
+    .bind(&new_img.owner)
+    .bind(new_img.min_disk)
+    .bind(new_img.min_ram)
+    .bind(new_img.protected)
+    .bind(new_img.virtual_size)
+    .bind(&new_img.visibility)
+    .bind(new_img.os_hidden)
+    .bind(&new_img.os_hash_algo)
+    .bind(&new_img.os_hash_value)
+    .execute(pool)
+    .await?;
+
+    for (name, value) in &new_img.properties {
+        sqlx::query(
+            "INSERT INTO image_properties (image_id, name, value, created_at, updated_at, deleted) \
+             VALUES (?, ?, ?, ?, ?, 0)",
+        )
+        .bind(&new_img.id)
+        .bind(name)
+        .bind(value)
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+
+    for tag in &new_img.tags {
+        sqlx::query(
+            "INSERT INTO image_tags (image_id, value, created_at, updated_at, deleted) \
+             VALUES (?, ?, ?, ?, 0)",
+        )
+        .bind(&new_img.id)
+        .bind(tag)
+        .bind(now)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+
+    get_image(pool, &new_img.id).await
+}
+
+pub async fn update_image(
+    pool: &MySqlPool,
+    image_id: &str,
+    patch: &UpdateImage,
+) -> Result<ImageView, DbError> {
+    let existing = get_image(pool, image_id).await?;
+    let now = Utc::now().naive_utc();
+
+    sqlx::query(
+        "UPDATE images SET name = ?, status = ?, disk_format = ?, container_format = ?, \
+         owner = ?, min_disk = ?, min_ram = ?, protected = ?, virtual_size = ?, \
+         visibility = ?, os_hidden = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+    )
+    .bind(patch.name.as_ref().or(existing.name.as_ref()))
+    .bind(patch.status.as_deref().unwrap_or(&existing.status))
+    .bind(
+        patch
+            .disk_format
+            .as_ref()
+            .or(existing.disk_format.as_ref()),
+    )
+    .bind(
+        patch
+            .container_format
+            .as_ref()
+            .or(existing.container_format.as_ref()),
+    )
+    .bind(patch.owner.as_ref().or(existing.owner.as_ref()))
+    .bind(patch.min_disk.unwrap_or(existing.min_disk))
+    .bind(patch.min_ram.unwrap_or(existing.min_ram))
+    .bind(patch.protected.unwrap_or(existing.protected))
+    .bind(patch.virtual_size.or(existing.virtual_size))
+    .bind(
+        patch
+            .visibility
+            .as_deref()
+            .unwrap_or(&existing.visibility),
+    )
+    .bind(patch.os_hidden.unwrap_or(existing.os_hidden))
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    for key in &patch.remove_properties {
+        sqlx::query(
+            "UPDATE image_properties SET deleted = 1, deleted_at = ?, updated_at = ? \
+             WHERE image_id = ? AND name = ? AND deleted = 0",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(image_id)
+        .bind(key)
+        .execute(pool)
+        .await?;
+    }
+
+    for (key, value) in &patch.set_properties {
+        let updated = sqlx::query(
+            "UPDATE image_properties SET value = ?, updated_at = ? \
+             WHERE image_id = ? AND name = ? AND deleted = 0",
+        )
+        .bind(value)
+        .bind(now)
+        .bind(image_id)
+        .bind(key)
+        .execute(pool)
+        .await?;
+
+        if updated.rows_affected() == 0 {
+            sqlx::query(
+                "INSERT INTO image_properties (image_id, name, value, created_at, updated_at, deleted) \
+                 VALUES (?, ?, ?, ?, ?, 0)",
+            )
+            .bind(image_id)
+            .bind(key)
+            .bind(value)
+            .bind(now)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    get_image(pool, image_id).await
+}
+
+pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    let res = sqlx::query(
+        "UPDATE images SET status = 'deleted', deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::NotFound(format!("image '{image_id}'")));
+    }
+
+    sqlx::query(
+        "UPDATE image_locations SET status = 'deleted', deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE image_id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE image_properties SET deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE image_id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE image_tags SET deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE image_id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn set_image_status(
+    pool: &MySqlPool,
+    image_id: &str,
+    status: &str,
+) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    let res = sqlx::query(
+        "UPDATE images SET status = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+    )
+    .bind(status)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::NotFound(format!("image '{image_id}'")));
+    }
+    Ok(())
+}
+
+pub async fn set_image_data_meta(
+    pool: &MySqlPool,
+    image_id: &str,
+    size: i64,
+    checksum_md5: &str,
+    os_hash_algo: &str,
+    os_hash_value: &str,
+    status: &str,
+) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    let res = sqlx::query(
+        "UPDATE images SET size = ?, checksum = ?, os_hash_algo = ?, os_hash_value = ?, \
+         status = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+    )
+    .bind(size)
+    .bind(checksum_md5)
+    .bind(os_hash_algo)
+    .bind(os_hash_value)
+    .bind(status)
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::NotFound(format!("image '{image_id}'")));
+    }
+    Ok(())
+}
+
+/// Returns total bytes used by non-deleted images, optionally scoped to an owner.
+/// Uses `CAST(COALESCE(SUM(size), 0) AS SIGNED)` so `sqlx` decodes `i64` cleanly.
+pub async fn get_usage_bytes(pool: &MySqlPool, owner: Option<&str>) -> Result<i64, DbError> {
+    let total = match owner {
+        Some(owner_id) => {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT CAST(COALESCE(SUM(size), 0) AS SIGNED) FROM images \
+                 WHERE deleted = 0 AND owner = ?",
+            )
+            .bind(owner_id)
+            .fetch_one(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT CAST(COALESCE(SUM(size), 0) AS SIGNED) FROM images WHERE deleted = 0",
+            )
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    Ok(total)
+}
