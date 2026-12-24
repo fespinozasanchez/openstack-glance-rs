@@ -506,7 +506,7 @@ pub async fn patch_image(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(image_id): Path<String>,
-    Json(body): Json<Value>,
+    raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
@@ -514,6 +514,8 @@ pub async fn patch_image(
     let target = image_to_policy_target(&existing, None);
     authorize(&state, &identity, "modify_image", &target)?;
 
+    let body: Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| ApiError::bad_request(format!("Invalid JSON Patch body: {e}")))?;
     let ops = body
         .as_array()
         .ok_or_else(|| ApiError::bad_request("PATCH body must be a JSON array of operations"))?;
