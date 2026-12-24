@@ -57,6 +57,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/metrics", get(discovery::metrics))
         // Info endpoints
         .route("/v2/info/import", get(discovery::info_import))
+        .route("/v2/info/import/detail", get(discovery::info_import_detail))
         .route("/v2/info/stores", get(discovery::info_stores))
         .route("/v2/info/stores/detail", get(discovery::info_stores_detail))
         .route("/v2/info/usage", get(discovery::info_usage))

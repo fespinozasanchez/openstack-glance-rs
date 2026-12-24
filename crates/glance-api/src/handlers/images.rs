@@ -821,6 +821,12 @@ pub async fn deactivate_image(
         "deactivate",
         &image_to_policy_target(&img, None),
     )?;
+    if img.status != "active" && img.status != "deactivated" {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to deactivate image in status '{}'",
+            img.status
+        )));
+    }
     set_image_status(db.pool(), &image_id, "deactivated").await?;
     Ok(StatusCode::NO_CONTENT)
 }

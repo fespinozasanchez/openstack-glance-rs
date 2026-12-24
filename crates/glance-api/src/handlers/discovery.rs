@@ -102,6 +102,36 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+/// `GET /v2/info/import/detail` — admin/service import methods and plugin details.
+pub async fn info_import_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    authorize(
+        &state,
+        &identity,
+        "stores_info_detail",
+        &PolicyTarget::default(),
+    )?;
+    let methods = if state.config.enable_image_import {
+        state.config.enabled_import_methods.clone()
+    } else {
+        Vec::new()
+    };
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "import-methods": {
+                "description": "Import methods supported by glance-rs",
+                "type": "array",
+                "value": methods,
+            },
+            "plugins": []
+        })),
+    ))
+}
+
 /// `GET /v2/info/import` — supported interoperable image import methods.
 pub async fn info_import(
     State(state): State<AppState>,
