@@ -1,0 +1,843 @@
+//! Glance v2 image CRUD, JSON Patch, import, location, and action handlers.
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use glance_db::images::{
+    create_image as db_create_image, delete_image as db_delete_image, get_image as db_get_image,
+    list_images as db_list_images, set_image_data_meta, set_image_status,
+    update_image as db_update_image,
+};
+use glance_db::locations::{add_location, delete_location_by_store, list_locations};
+use glance_db::tasks::list_tasks_by_image;
+use glance_db::{ImageFilters, ImageView, NewImage, NewLocation, UpdateImage};
+use glance_notify::GlanceEvent;
+use glance_store::HttpStore;
+use glance_store::ImageStore;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::auth::{authenticate, authorize, image_to_policy_target, owner_target};
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Reserved top-level Glance image fields that are not custom properties.
+const CORE_IMAGE_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "status",
+    "visibility",
+    "protected",
+    "checksum",
+    "os_hash_algo",
+    "os_hash_value",
+    "os_hidden",
+    "owner",
+    "size",
+    "virtual_size",
+    "container_format",
+    "disk_format",
+    "min_ram",
+    "min_disk",
+    "created_at",
+    "updated_at",
+    "tags",
+    "locations",
+    "direct_url",
+    "self",
+    "file",
+    "schema",
+    "stores",
+];
+
+fn fmt_dt(dt: chrono::NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// Serialize an [`ImageView`] into the flat Glance v2 JSON representation.
+pub fn image_to_json(img: &ImageView, show_direct_url: bool, show_locations: bool) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), json!(img.id));
+    obj.insert("name".to_string(), json!(img.name));
+    obj.insert("status".to_string(), json!(img.status));
+    obj.insert("visibility".to_string(), json!(img.visibility));
+    obj.insert("protected".to_string(), json!(img.protected));
+    obj.insert("checksum".to_string(), json!(img.checksum));
+    obj.insert("os_hash_algo".to_string(), json!(img.os_hash_algo));
+    obj.insert("os_hash_value".to_string(), json!(img.os_hash_value));
+    obj.insert("os_hidden".to_string(), json!(img.os_hidden));
+    obj.insert("owner".to_string(), json!(img.owner));
+    obj.insert("size".to_string(), json!(img.size));
+    obj.insert("virtual_size".to_string(), json!(img.virtual_size));
+    obj.insert("container_format".to_string(), json!(img.container_format));
+    obj.insert("disk_format".to_string(), json!(img.disk_format));
+    obj.insert("min_ram".to_string(), json!(img.min_ram));
+    obj.insert("min_disk".to_string(), json!(img.min_disk));
+    obj.insert("created_at".to_string(), json!(fmt_dt(img.created_at)));
+    obj.insert(
+        "updated_at".to_string(),
+        json!(fmt_dt(img.updated_at.unwrap_or(img.created_at))),
+    );
+    obj.insert("tags".to_string(), json!(img.tags));
+    obj.insert("self".to_string(), json!(format!("/v2/images/{}", img.id)));
+    obj.insert(
+        "file".to_string(),
+        json!(format!("/v2/images/{}/file", img.id)),
+    );
+    obj.insert("schema".to_string(), json!("/v2/schemas/image"));
+
+    if show_direct_url && let Some(first) = img.locations.first() {
+        obj.insert("direct_url".to_string(), json!(first.value));
+    }
+    if show_locations {
+        let locs: Vec<Value> = img
+            .locations
+            .iter()
+            .map(|l| {
+                let meta: Value = l
+                    .meta_data
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                json!({
+                    "url": l.value,
+                    "metadata": meta,
+                })
+            })
+            .collect();
+        obj.insert("locations".to_string(), Value::Array(locs));
+    }
+
+    // Flatten custom properties directly into the top-level JSON object.
+    for (k, v) in &img.properties {
+        if !obj.contains_key(k) {
+            obj.insert(k.clone(), json!(v));
+        }
+    }
+
+    Value::Object(obj)
+}
+
+/// Apply RFC 6902 / Glance v2.1 JSON Patch operations to an [`UpdateImage`].
+pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
+    let mut patch = UpdateImage::default();
+
+    for op_val in ops {
+        let op = op_val
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad_request("JSON patch item missing 'op'"))?;
+        let path = op_val
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad_request("JSON patch item missing 'path'"))?;
+        let field = path
+            .strip_prefix('/')
+            .filter(|s| !s.is_empty() && !s.contains('/'))
+            .ok_or_else(|| ApiError::bad_request(format!("Invalid patch path '{path}'")))?;
+
+        match op {
+            "add" | "replace" => {
+                let value = op_val.get("value").ok_or_else(|| {
+                    ApiError::bad_request(format!("JSON patch '{op}' missing 'value'"))
+                })?;
+                match field {
+                    "name" => patch.name = value.as_str().map(ToOwned::to_owned),
+                    "visibility" => {
+                        let vis = value
+                            .as_str()
+                            .ok_or_else(|| ApiError::bad_request("visibility must be a string"))?;
+                        patch.visibility = Some(vis.to_string());
+                    }
+                    "protected" => {
+                        let b = value
+                            .as_bool()
+                            .ok_or_else(|| ApiError::bad_request("protected must be a boolean"))?;
+                        patch.protected = Some(b);
+                    }
+                    "os_hidden" => {
+                        let b = value
+                            .as_bool()
+                            .ok_or_else(|| ApiError::bad_request("os_hidden must be a boolean"))?;
+                        patch.os_hidden = Some(b);
+                    }
+                    "min_disk" => {
+                        let n = value
+                            .as_i64()
+                            .ok_or_else(|| ApiError::bad_request("min_disk must be an integer"))?;
+                        patch.min_disk = Some(n as i32);
+                    }
+                    "min_ram" => {
+                        let n = value
+                            .as_i64()
+                            .ok_or_else(|| ApiError::bad_request("min_ram must be an integer"))?;
+                        patch.min_ram = Some(n as i32);
+                    }
+                    "disk_format" => patch.disk_format = value.as_str().map(ToOwned::to_owned),
+                    "container_format" => {
+                        patch.container_format = value.as_str().map(ToOwned::to_owned)
+                    }
+                    "owner" => patch.owner = value.as_str().map(ToOwned::to_owned),
+                    "virtual_size" => patch.virtual_size = value.as_i64(),
+                    "id" | "created_at" | "updated_at" | "checksum" | "size" | "os_hash_algo"
+                    | "os_hash_value" | "status" => {
+                        return Err(ApiError::forbidden(format!(
+                            "Field '{field}' is read-only and cannot be patched"
+                        )));
+                    }
+                    custom => {
+                        let str_val = match value {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        patch.set_properties.insert(custom.to_string(), str_val);
+                    }
+                }
+            }
+            "remove" => {
+                if CORE_IMAGE_FIELDS.contains(&field) {
+                    match field {
+                        "name" => patch.name = None,
+                        "disk_format" => patch.disk_format = None,
+                        "container_format" => patch.container_format = None,
+                        _ => {
+                            return Err(ApiError::bad_request(format!(
+                                "Core field '{field}' cannot be removed"
+                            )));
+                        }
+                    }
+                } else {
+                    patch.remove_properties.push(field.to_string());
+                }
+            }
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "Unsupported JSON patch op '{other}'"
+                )));
+            }
+        }
+    }
+
+    Ok(patch)
+}
+
+fn value_to_prop_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `GET /v2/images` — list images with multi-value query filtering and pagination.
+pub async fn list_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    authorize(&state, &identity, "get_images", &owner_target(None, None))?;
+    let db = state.require_db()?;
+
+    let mut filters = ImageFilters::default();
+    let mut size_min: Option<i64> = None;
+    let mut size_max: Option<i64> = None;
+    let mut checksum_filter: Option<String> = None;
+    let mut tag_filters: Vec<String> = Vec::new();
+    let mut requested_limit: Option<i64> = None;
+
+    for (k, v) in &params {
+        match k.as_str() {
+            "limit" => requested_limit = v.parse::<i64>().ok(),
+            "marker" => filters.marker = Some(v.clone()),
+            "sort_key" => filters.sort_key = Some(v.clone()),
+            "sort_dir" => filters.sort_dir = Some(v.clone()),
+            "sort" => {
+                let first = v.split(',').next().unwrap_or("");
+                if let Some((sk, sd)) = first.split_once(':') {
+                    filters.sort_key = Some(sk.to_string());
+                    filters.sort_dir = Some(sd.to_string());
+                } else if !first.is_empty() {
+                    filters.sort_key = Some(first.to_string());
+                }
+            }
+            "visibility" => filters.visibility = Some(v.clone()),
+            "status" => filters.status = Some(v.clone()),
+            "owner" => filters.owner = Some(v.clone()),
+            "name" => filters.name = Some(v.clone()),
+            "disk_format" => filters.disk_format = Some(v.clone()),
+            "container_format" => filters.container_format = Some(v.clone()),
+            "tag" => tag_filters.push(v.clone()),
+            "os_hidden" => filters.os_hidden = v.parse::<bool>().ok(),
+            "size_min" => size_min = v.parse::<i64>().ok(),
+            "size_max" => size_max = v.parse::<i64>().ok(),
+            "checksum" => checksum_filter = Some(v.clone()),
+            "member_status" => {
+                if !identity.is_admin {
+                    filters.member_id = Some(identity.project_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(first_tag) = tag_filters.first() {
+        filters.tag = Some(first_tag.clone());
+    }
+    if let Some(lim) = requested_limit {
+        filters.limit = Some(lim.saturating_add(1));
+    }
+
+    let mut rows = db_list_images(db.pool(), &filters).await?;
+
+    // Apply in-memory secondary filters for fields not in ImageFilters.
+    rows.retain(|img| {
+        if !identity.is_admin {
+            let is_owner = img.owner.as_deref() == Some(identity.project_id.as_str());
+            let is_public_or_comm = img.visibility == "public" || img.visibility == "community";
+            if !is_owner && !is_public_or_comm && filters.member_id.is_none() {
+                return false;
+            }
+        }
+        if let Some(min) = size_min
+            && img.size.unwrap_or(0) < min
+        {
+            return false;
+        }
+        if let Some(max) = size_max
+            && img.size.unwrap_or(0) > max
+        {
+            return false;
+        }
+        if let Some(cs) = &checksum_filter
+            && img.checksum.as_deref() != Some(cs.as_str())
+        {
+            return false;
+        }
+        if tag_filters.len() > 1 {
+            for t in &tag_filters[1..] {
+                if !img.tags.contains(t) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    let mut next_link: Option<String> = None;
+    if let Some(lim) = requested_limit
+        && lim >= 0
+        && (rows.len() as i64) > lim
+    {
+        rows.truncate(lim as usize);
+        if let Some(last) = rows.last() {
+            next_link = Some(format!("/v2/images?limit={lim}&marker={}", last.id));
+        }
+    }
+
+    let images: Vec<Value> = rows
+        .iter()
+        .map(|img| {
+            image_to_json(
+                img,
+                state.config.show_image_direct_url,
+                state.config.show_multiple_locations,
+            )
+        })
+        .collect();
+
+    let mut resp = json!({
+        "images": images,
+        "schema": "/v2/schemas/images",
+        "first": "/v2/images",
+    });
+    if let Some(next) = next_link
+        && let Some(map) = resp.as_object_mut()
+    {
+        map.insert("next".to_string(), json!(next));
+    }
+
+    Ok((StatusCode::OK, Json(resp)))
+}
+
+/// `POST /v2/images` — create a new image record (`201 Created`).
+pub async fn create_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("Request body must be a JSON object"))?;
+
+    let visibility = obj
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or("shared")
+        .to_ascii_lowercase();
+    let owner = obj
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if identity.project_id.is_empty() {
+                None
+            } else {
+                Some(identity.project_id.clone())
+            }
+        });
+
+    let target = owner_target(owner.clone(), Some(visibility.clone()));
+    authorize(&state, &identity, "add_image", &target)?;
+    if visibility == "public" {
+        authorize(&state, &identity, "publicize_image", &target)?;
+    } else if visibility == "community" {
+        authorize(&state, &identity, "communitize_image", &target)?;
+    }
+
+    let db = state.require_db()?;
+
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let tags: Vec<String> = obj
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut properties = BTreeMap::new();
+    for (k, v) in obj {
+        if !CORE_IMAGE_FIELDS.contains(&k.as_str()) {
+            properties.insert(k.clone(), value_to_prop_string(v));
+        }
+    }
+
+    let new_img = NewImage {
+        id: id.clone(),
+        name: obj.get("name").and_then(Value::as_str).map(ToOwned::to_owned),
+        size: None,
+        status: "queued".to_string(),
+        disk_format: obj
+            .get("disk_format")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        container_format: obj
+            .get("container_format")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        checksum: None,
+        owner,
+        min_disk: obj.get("min_disk").and_then(Value::as_i64).unwrap_or(0) as i32,
+        min_ram: obj.get("min_ram").and_then(Value::as_i64).unwrap_or(0) as i32,
+        protected: obj
+            .get("protected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        virtual_size: obj.get("virtual_size").and_then(Value::as_i64),
+        visibility,
+        os_hidden: obj
+            .get("os_hidden")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        os_hash_algo: None,
+        os_hash_value: None,
+        properties,
+        tags,
+    };
+
+    let created = db_create_image(db.pool(), &new_img).await?;
+    let json_body = image_to_json(
+        &created,
+        state.config.show_image_direct_url,
+        state.config.show_multiple_locations,
+    );
+    state
+        .notifier
+        .publish(GlanceEvent {
+            event_type: "image.create".to_string(),
+            payload: json_body.clone(),
+        })
+        .await;
+
+    let location = format!("/v2/images/{}", created.id);
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Json(json_body),
+    ))
+}
+
+/// `GET /v2/images/{id}` — retrieve a single image with flat properties and `ETag`.
+pub async fn get_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    let target = image_to_policy_target(&img, None);
+    authorize(&state, &identity, "get_image", &target)?;
+
+    let etag = format!("\"{}\"", img.checksum.as_deref().unwrap_or(&img.id));
+    let body = image_to_json(
+        &img,
+        state.config.show_image_direct_url,
+        state.config.show_multiple_locations,
+    );
+    Ok((StatusCode::OK, [(header::ETAG, etag)], Json(body)))
+}
+
+/// `PATCH /v2/images/{id}` — update image fields/properties using JSON Patch.
+pub async fn patch_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let existing = db_get_image(db.pool(), &image_id).await?;
+    let target = image_to_policy_target(&existing, None);
+    authorize(&state, &identity, "modify_image", &target)?;
+
+    let ops = body
+        .as_array()
+        .ok_or_else(|| ApiError::bad_request("PATCH body must be a JSON array of operations"))?;
+    let patch = apply_json_patch(ops)?;
+
+    if let Some(vis) = &patch.visibility {
+        if vis == "public" {
+            authorize(&state, &identity, "publicize_image", &target)?;
+        } else if vis == "community" {
+            authorize(&state, &identity, "communitize_image", &target)?;
+        }
+    }
+
+    let updated = db_update_image(db.pool(), &image_id, &patch).await?;
+    let body = image_to_json(
+        &updated,
+        state.config.show_image_direct_url,
+        state.config.show_multiple_locations,
+    );
+    state
+        .notifier
+        .publish(GlanceEvent {
+            event_type: "image.update".to_string(),
+            payload: body.clone(),
+        })
+        .await;
+
+    Ok((StatusCode::OK, Json(body)))
+}
+
+/// `DELETE /v2/images/{id}` — delete an image and its stored data (`204 No Content`).
+pub async fn delete_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let existing = db_get_image(db.pool(), &image_id).await?;
+    let target = image_to_policy_target(&existing, None);
+    authorize(&state, &identity, "delete_image", &target)?;
+
+    if existing.protected {
+        return Err(ApiError::forbidden(format!(
+            "Image '{image_id}' is protected and cannot be deleted"
+        )));
+    }
+
+    for loc in &existing.locations {
+        if let Ok(store) = state.stores.by_uri(&loc.value) {
+            let _ = store.delete(&loc.value).await;
+        }
+    }
+
+    db_delete_image(db.pool(), &image_id).await?;
+    state
+        .notifier
+        .publish(GlanceEvent {
+            event_type: "image.delete".to_string(),
+            payload: json!({ "id": image_id }),
+        })
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v2/images/{id}/tasks` — list tasks associated with an image.
+pub async fn get_image_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "get_image",
+        &image_to_policy_target(&img, None),
+    )?;
+    let rows = list_tasks_by_image(db.pool(), &image_id).await?;
+    let tasks: Vec<Value> = rows
+        .into_iter()
+        .map(crate::handlers::tasks::task_to_json)
+        .collect();
+    Ok((StatusCode::OK, Json(json!({ "tasks": tasks }))))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportRequest {
+    method: ImportMethod,
+    #[serde(default)]
+    stores: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportMethod {
+    name: String,
+    uri: Option<String>,
+}
+
+/// `POST /v2/images/{id}/import` — interoperable image import (`202 Accepted`).
+pub async fn import_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+    Json(req): Json<ImportRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "upload_image",
+        &image_to_policy_target(&img, None),
+    )?;
+
+    if !state.config.enable_image_import {
+        return Err(ApiError::bad_request("Image import is disabled"));
+    }
+
+    let data = match req.method.name.as_str() {
+        "glance-direct" => {
+            let staging_path = std::path::PathBuf::from(&state.config.staging_dir).join(&image_id);
+            let bytes = tokio::fs::read(&staging_path).await.map_err(|e| {
+                ApiError::bad_request(format!("Failed to read staged image data: {e}"))
+            })?;
+            let _ = tokio::fs::remove_file(&staging_path).await;
+            bytes::Bytes::from(bytes)
+        }
+        "web-download" => {
+            let uri = req.method.uri.as_deref().ok_or_else(|| {
+                ApiError::bad_request("web-download import requires method.uri")
+            })?;
+            let http = HttpStore::new("web-download")?;
+            http.get(uri).await?
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported import method '{other}'"
+            )));
+        }
+    };
+
+    let target_store = if let Some(name) = req.stores.first() {
+        state.stores.get(name)?
+    } else {
+        state.stores.default_store()?
+    };
+
+    let stored = target_store
+        .put(&image_id, data, &state.config.hashing_algorithm)
+        .await?;
+
+    let meta = json!({ "store": target_store.name() }).to_string();
+    add_location(
+        db.pool(),
+        &NewLocation {
+            image_id: image_id.clone(),
+            value: stored.uri,
+            meta_data: Some(meta),
+            status: "active".to_string(),
+        },
+    )
+    .await?;
+
+    set_image_data_meta(
+        db.pool(),
+        &image_id,
+        stored.size as i64,
+        &stored.checksum_md5,
+        &stored.os_hash_algo,
+        &stored.os_hash_value,
+        "active",
+    )
+    .await?;
+
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// `DELETE /v2/stores/{store_id}/{image_id}` — remove image copy from a specific store.
+pub async fn delete_image_from_store(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((store_id, image_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "delete_image_location",
+        &image_to_policy_target(&img, None),
+    )?;
+
+    let store = state.stores.get(&store_id)?;
+    for loc in &img.locations {
+        if let Some(meta) = &loc.meta_data
+            && meta.contains(&store_id)
+        {
+            let _ = store.delete(&loc.value).await;
+        }
+    }
+    delete_location_by_store(db.pool(), &image_id, &store_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v2/images/{id}/locations` — list locations registered for an image.
+pub async fn get_locations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "get_image_location",
+        &image_to_policy_target(&img, None),
+    )?;
+
+    let locs: Vec<Value> = list_locations(db.pool(), &image_id)
+        .await?
+        .into_iter()
+        .map(|l| {
+            let meta: Value = l
+                .meta_data
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            json!({
+                "url": l.value,
+                "metadata": meta,
+                "status": l.status,
+            })
+        })
+        .collect();
+    Ok((StatusCode::OK, Json(Value::Array(locs))))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddLocationRequest {
+    url: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+/// `POST /v2/images/{id}/locations` — register a new external location for an image.
+pub async fn post_location(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+    Json(req): Json<AddLocationRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "set_image_location",
+        &image_to_policy_target(&img, None),
+    )?;
+
+    let loc = add_location(
+        db.pool(),
+        &NewLocation {
+            image_id,
+            value: req.url,
+            meta_data: Some(req.metadata.to_string()),
+            status: "active".to_string(),
+        },
+    )
+    .await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "url": loc.value,
+            "metadata": req.metadata,
+            "status": loc.status,
+        })),
+    ))
+}
+
+/// `POST /v2/images/{id}/actions/deactivate` — admin-only image deactivation.
+pub async fn deactivate_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "deactivate",
+        &image_to_policy_target(&img, None),
+    )?;
+    set_image_status(db.pool(), &image_id, "deactivated").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v2/images/{id}/actions/reactivate` — admin-only image reactivation.
+pub async fn reactivate_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    let db = state.require_db()?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    authorize(
+        &state,
+        &identity,
+        "reactivate",
+        &image_to_policy_target(&img, None),
+    )?;
+    set_image_status(db.pool(), &image_id, "active").await?;
+    Ok(StatusCode::NO_CONTENT)
+}
