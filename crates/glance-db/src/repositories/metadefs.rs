@@ -172,6 +172,18 @@ pub async fn list_namespace_resource_types(
     Ok(rows)
 }
 
+pub async fn list_all_namespace_resource_types(
+    pool: &MySqlPool,
+) -> Result<Vec<MetadefNamespaceResourceTypeView>, DbError> {
+    let rows = sqlx::query_as::<_, MetadefNamespaceResourceTypeView>(
+        "SELECT resource_type_id, namespace_id, properties_target, prefix, created_at, updated_at \
+         FROM metadef_namespace_resource_types",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn create_namespace_resource_type(
     pool: &MySqlPool,
     assoc: &NewMetadefNamespaceResourceType,

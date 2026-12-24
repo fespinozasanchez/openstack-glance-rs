@@ -1,21 +1,24 @@
 //! Glance v2 Metadata Definitions (metadefs) CRUD handlers.
 
+use std::collections::HashMap;
+
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use glance_db::metadefs::{
     create_metadef_tag, create_namespace, create_namespace_resource_type, create_object,
     create_property, create_resource_type, delete_metadef_tag, delete_namespace,
     delete_namespace_resource_type, delete_object, delete_property, delete_resource_type,
-    get_namespace, list_metadef_tags, list_namespace_resource_types, list_namespaces,
-    list_objects, list_properties, list_resource_types, update_namespace, update_object,
-    update_property,
+    get_namespace, list_all_namespace_resource_types, list_metadef_tags,
+    list_namespace_resource_types, list_namespaces, list_objects, list_properties,
+    list_resource_types, update_namespace, update_object, update_property,
 };
 use glance_db::{
-    MetadefNamespaceView, MetadefObjectView, MetadefPropertyView, MetadefResourceTypeView,
-    MetadefTagView, NewMetadefNamespace, NewMetadefNamespaceResourceType, NewMetadefObject,
-    NewMetadefProperty, NewMetadefResourceType, NewMetadefTag, UpdateMetadefNamespace,
+    MetadefNamespaceResourceTypeView, MetadefNamespaceView, MetadefObjectView,
+    MetadefPropertyView, MetadefResourceTypeView, MetadefTagView, NewMetadefNamespace,
+    NewMetadefNamespaceResourceType, NewMetadefObject, NewMetadefProperty, NewMetadefResourceType,
+    NewMetadefTag, UpdateMetadefNamespace,
 };
 use glance_policy::PolicyTarget;
 use serde::Deserialize;
@@ -27,6 +30,23 @@ use crate::state::AppState;
 
 fn fmt_dt(dt: chrono::NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn assoc_to_json(a: &MetadefNamespaceResourceTypeView, rt_name: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".to_string(), json!(rt_name));
+    if let Some(prefix) = &a.prefix {
+        obj.insert("prefix".to_string(), json!(prefix));
+    }
+    if let Some(target) = &a.properties_target {
+        obj.insert("properties_target".to_string(), json!(target));
+    }
+    obj.insert("created_at".to_string(), json!(fmt_dt(a.created_at)));
+    obj.insert(
+        "updated_at".to_string(),
+        json!(fmt_dt(a.updated_at.unwrap_or(a.created_at))),
+    );
+    Value::Object(obj)
 }
 
 fn ns_to_json(ns: &MetadefNamespaceView) -> Value {
@@ -42,6 +62,14 @@ fn ns_to_json(ns: &MetadefNamespaceView) -> Value {
         "self": format!("/v2/metadefs/namespaces/{}", ns.namespace),
         "schema": "/v2/schemas/metadefs/namespace",
     })
+}
+
+fn ns_to_json_with_assocs(ns: &MetadefNamespaceView, assocs: Vec<Value>) -> Value {
+    let mut val = ns_to_json(ns);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("resource_type_associations".to_string(), json!(assocs));
+    }
+    val
 }
 
 fn rt_to_json(rt: &MetadefResourceTypeView) -> Value {
@@ -159,10 +187,21 @@ pub async fn delete_resource_type_handler(
 
 // --- Namespaces ---
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ListNamespacesQuery {
+    resource_types: Option<String>,
+    visibility: Option<String>,
+    sort_key: Option<String>,
+    sort_dir: Option<String>,
+    limit: Option<usize>,
+    marker: Option<String>,
+}
+
 /// `GET /v2/metadefs/namespaces`
 pub async fn list_namespaces_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListNamespacesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
     authorize(
@@ -172,19 +211,119 @@ pub async fn list_namespaces_handler(
         &PolicyTarget::default(),
     )?;
     let db = state.require_db()?;
-    let items: Vec<Value> = list_namespaces(db.pool())
-        .await?
+    let mut namespaces = list_namespaces(db.pool()).await?;
+    let all_rts = list_resource_types(db.pool()).await?;
+    let rt_names: HashMap<i32, String> = all_rts.into_iter().map(|r| (r.id, r.name)).collect();
+    let all_assocs = list_all_namespace_resource_types(db.pool()).await?;
+
+    let mut assocs_by_ns: HashMap<i32, Vec<(String, Value)>> = HashMap::new();
+    for a in all_assocs {
+        if let Some(name) = rt_names.get(&a.resource_type_id) {
+            let val = assoc_to_json(&a, name);
+            assocs_by_ns
+                .entry(a.namespace_id)
+                .or_default()
+                .push((name.clone(), val));
+        }
+    }
+
+    // Filter by visibility
+    if let Some(vis) = query
+        .visibility
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        namespaces.retain(|ns| ns.visibility.as_deref().unwrap_or("private") == vis);
+    }
+
+    // Filter by comma-separated resource_types (matches any requested type)
+    let filter_rts: Vec<String> = query
+        .resource_types
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !filter_rts.is_empty() {
+        namespaces.retain(|ns| {
+            assocs_by_ns
+                .get(&ns.id)
+                .is_some_and(|list| list.iter().any(|(name, _)| filter_rts.contains(name)))
+        });
+    }
+
+    // Sort
+    let sort_key = query.sort_key.as_deref().unwrap_or("created_at");
+    let desc = query
+        .sort_dir
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("desc"));
+    namespaces.sort_by(|a, b| {
+        let ord = match sort_key {
+            "namespace" => a.namespace.cmp(&b.namespace),
+            "name" => a.display_name.cmp(&b.display_name),
+            "updated_at" => a.updated_at.cmp(&b.updated_at),
+            _ => a.created_at.cmp(&b.created_at).then(a.namespace.cmp(&b.namespace)),
+        };
+        if desc { ord.reverse() } else { ord }
+    });
+
+    // Apply marker pagination
+    if let Some(marker) = query
+        .marker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pos) = namespaces.iter().position(|ns| ns.namespace == marker) {
+            namespaces = namespaces.split_off(pos + 1);
+        } else {
+            namespaces.clear();
+        }
+    }
+
+    let next_marker = if let Some(limit) = query.limit.filter(|&l| l > 0) {
+        if namespaces.len() > limit {
+            namespaces.truncate(limit);
+            namespaces.last().map(|ns| ns.namespace.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let items: Vec<Value> = namespaces
         .iter()
-        .map(ns_to_json)
+        .map(|ns| {
+            let assocs = assocs_by_ns
+                .remove(&ns.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect();
+            ns_to_json_with_assocs(ns, assocs)
+        })
         .collect();
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "namespaces": items,
-            "first": "/v2/metadefs/namespaces",
-            "schema": "/v2/schemas/metadefs/namespaces",
-        })),
-    ))
+
+    let mut resp = json!({
+        "namespaces": items,
+        "first": "/v2/metadefs/namespaces",
+        "schema": "/v2/schemas/metadefs/namespaces",
+    });
+    if let Some(m) = next_marker
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert(
+            "next".to_string(),
+            json!(format!("/v2/metadefs/namespaces?marker={m}")),
+        );
+    }
+    Ok((StatusCode::OK, Json(resp)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,7 +379,45 @@ pub async fn get_namespace_handler(
     )?;
     let db = state.require_db()?;
     let ns = get_namespace(db.pool(), &namespace).await?;
-    Ok((StatusCode::OK, Json(ns_to_json(&ns))))
+    let all_rts = list_resource_types(db.pool()).await?;
+    let assocs = list_namespace_resource_types(db.pool(), ns.id).await?;
+    let assoc_json: Vec<Value> = assocs
+        .iter()
+        .filter_map(|a| {
+            all_rts
+                .iter()
+                .find(|r| r.id == a.resource_type_id)
+                .map(|r| assoc_to_json(a, &r.name))
+        })
+        .collect();
+
+    let props = list_properties(db.pool(), ns.id).await?;
+    let mut props_map = Map::new();
+    for p in &props {
+        let mut obj: Map<String, Value> = serde_json::from_str(&p.json_schema).unwrap_or_default();
+        obj.remove("name");
+        props_map.insert(p.name.clone(), Value::Object(obj));
+    }
+
+    let objects: Vec<Value> = list_objects(db.pool(), ns.id)
+        .await?
+        .iter()
+        .map(obj_to_json)
+        .collect();
+
+    let tags: Vec<Value> = list_metadef_tags(db.pool(), ns.id)
+        .await?
+        .iter()
+        .map(tag_to_json)
+        .collect();
+
+    let mut body = ns_to_json_with_assocs(&ns, assoc_json);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("properties".to_string(), Value::Object(props_map));
+        obj.insert("objects".to_string(), json!(objects));
+        obj.insert("tags".to_string(), json!(tags));
+    }
+    Ok((StatusCode::OK, Json(body)))
 }
 
 #[derive(Debug, Deserialize)]
