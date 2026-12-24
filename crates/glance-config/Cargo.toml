@@ -1,0 +1,9 @@
+[package]
+name = "glance-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Configuration parser and environment override loader for glance-rs"
+
+[dependencies]
+thiserror.workspace = true

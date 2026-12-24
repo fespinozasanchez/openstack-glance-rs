@@ -1,0 +1,217 @@
+use std::collections::HashMap;
+use std::fs;
+
+use glance_config::{ConfigError, GlanceConfig};
+
+#[test]
+fn defaults_match_expected_values() {
+    let cfg = GlanceConfig::default();
+    assert_eq!(cfg.bind_addr, "0.0.0.0:9292");
+    assert_eq!(cfg.public_endpoint, None);
+    assert_eq!(cfg.database_max_connections, 16);
+    assert_eq!(cfg.token_cache_ttl_secs, 300);
+    assert!(cfg.cors_allowed_origins.is_empty());
+    assert!(cfg.enabled_backends.is_empty());
+    assert_eq!(cfg.default_backend, "file");
+    assert_eq!(cfg.filesystem_store_datadir, "/var/lib/glance/images");
+    assert_eq!(cfg.staging_dir, "/var/lib/glance/staging");
+    assert_eq!(cfg.tasks_work_dir, "/var/lib/glance/tasks_work_dir");
+    assert_eq!(cfg.rbd_store_pool, "images");
+    assert_eq!(cfg.rbd_store_user, None);
+    assert_eq!(cfg.rbd_store_ceph_conf, "/etc/ceph/ceph.conf");
+    assert!(!cfg.show_image_direct_url);
+    assert!(!cfg.show_multiple_locations);
+    assert!(cfg.enable_image_import);
+    assert_eq!(
+        cfg.enabled_import_methods,
+        vec!["glance-direct", "web-download", "copy-image"]
+    );
+    assert_eq!(cfg.hashing_algorithm, "sha512");
+    assert_eq!(cfg.image_size_cap, 1_099_511_627_776);
+    assert_eq!(cfg.image_cache_max_size, 10_737_418_240);
+    assert_eq!(cfg.worker_id, "glance-rs");
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn parses_case_insensitive_multivalue_ini_and_normalizes_db_url() {
+    let ini = r#"
+        # Sample glance-api.conf
+        [DEFAULT]
+        BIND_HOST = ::1
+        bind_port = 9393
+        public_endpoint = https://images.example.invalid
+        enabled_backends = http:http, cinder:cinder, rbd:rbd
+        show_image_direct_url = true
+        show_multiple_locations = yes
+        enable_image_import = false
+        enabled_import_methods = glance-direct
+        enabled_import_methods = web-download, copy-image
+        hashing_algorithm = SHA256
+        image_size_cap = 2048
+        image_cache_max_size = 4096
+        worker_id = worker-01
+
+        [Database]
+        connection = mysql+pymysql://db.example.invalid:3306/glance?charset=utf8mb4&ssl_ca=%2Fetc%2Fssl%2Fca.pem&read_timeout=10&custom=1
+        max_pool_size = 32
+
+        [KEYSTONE_AUTHTOKEN]
+        www_authenticate_uri = https://identity.example.invalid:5000
+        cafile = /etc/ssl/keystone-ca.pem
+        token_cache_time = 120
+
+        [CORS]
+        allowed_origin = https://dashboard.example.invalid
+        allowed_origin = https://console.example.invalid, https://api.example.invalid
+
+        [glance_store]
+        default_backend = rbd
+        filesystem_store_datadir = /srv/glance/images
+        rbd_store_pool = custom_images
+        rbd_store_user = glance
+        rbd_store_ceph_conf = /etc/ceph/custom.conf
+
+        [os_glance_staging_store]
+        filesystem_store_datadir = /srv/glance/staging
+
+        [os_glance_tasks_store]
+        filesystem_store_datadir = /srv/glance/tasks
+
+        [ssl]
+        cert_file = /etc/ssl/glance.crt
+        key_file = /etc/ssl/glance.key
+    "#;
+
+    let cfg = GlanceConfig::from_str_ini(ini).expect("valid ini");
+    assert_eq!(cfg.bind_addr, "[::1]:9393");
+    assert_eq!(
+        cfg.public_endpoint.as_deref(),
+        Some("https://images.example.invalid")
+    );
+    assert_eq!(
+        cfg.database_url,
+        "mysql://db.example.invalid:3306/glance?custom=1"
+    );
+    assert_eq!(cfg.database_ssl_ca.as_deref(), Some("/etc/ssl/ca.pem"));
+    assert_eq!(cfg.database_max_connections, 32);
+    assert_eq!(
+        cfg.keystone_auth_url.as_deref(),
+        Some("https://identity.example.invalid:5000")
+    );
+    assert_eq!(
+        cfg.keystone_ssl_ca.as_deref(),
+        Some("/etc/ssl/keystone-ca.pem")
+    );
+    assert_eq!(cfg.token_cache_ttl_secs, 120);
+    assert_eq!(cfg.tls_cert_file.as_deref(), Some("/etc/ssl/glance.crt"));
+    assert_eq!(cfg.tls_key_file.as_deref(), Some("/etc/ssl/glance.key"));
+    assert_eq!(
+        cfg.cors_allowed_origins,
+        vec![
+            "https://dashboard.example.invalid",
+            "https://console.example.invalid",
+            "https://api.example.invalid",
+        ]
+    );
+    assert_eq!(
+        cfg.enabled_backends,
+        vec![
+            ("http".to_string(), "http".to_string()),
+            ("cinder".to_string(), "cinder".to_string()),
+            ("rbd".to_string(), "rbd".to_string()),
+        ]
+    );
+    assert_eq!(cfg.default_backend, "rbd");
+    assert_eq!(cfg.filesystem_store_datadir, "/srv/glance/images");
+    assert_eq!(cfg.staging_dir, "/srv/glance/staging");
+    assert_eq!(cfg.tasks_work_dir, "/srv/glance/tasks");
+    assert_eq!(cfg.rbd_store_pool, "custom_images");
+    assert_eq!(cfg.rbd_store_user.as_deref(), Some("glance"));
+    assert_eq!(cfg.rbd_store_ceph_conf, "/etc/ceph/custom.conf");
+    assert!(cfg.show_image_direct_url);
+    assert!(cfg.show_multiple_locations);
+    assert!(!cfg.enable_image_import);
+    assert_eq!(
+        cfg.enabled_import_methods,
+        vec!["glance-direct", "web-download", "copy-image"]
+    );
+    assert_eq!(cfg.hashing_algorithm, "sha256");
+    assert_eq!(cfg.image_size_cap, 2048);
+    assert_eq!(cfg.image_cache_max_size, 4096);
+    assert_eq!(cfg.worker_id, "worker-01");
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn applies_env_overrides_via_lookup() {
+    let mut env = HashMap::new();
+    env.insert("GLANCE_BIND_ADDR", "127.0.0.1:9999");
+    env.insert(
+        "GLANCE_DATABASE_URL",
+        "mysql+pymysql://db.test:3306/glance?charset=utf8&ssl_ca=/tmp/ca.pem",
+    );
+    env.insert("GLANCE_DATABASE_MAX_CONNECTIONS", "64");
+    env.insert("GLANCE_CORS_ALLOWED_ORIGINS", "https://a.test, https://b.test");
+    env.insert("GLANCE_ENABLED_BACKENDS", "fast:rbd, archive:file");
+    env.insert("GLANCE_DEFAULT_BACKEND", "fast");
+    env.insert("GLANCE_SHOW_IMAGE_DIRECT_URL", "true");
+    env.insert("GLANCE_WORKER_ID", "env-worker");
+
+    let mut cfg = GlanceConfig::default();
+    cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_string()))
+        .expect("env overrides should parse");
+
+    assert_eq!(cfg.bind_addr, "127.0.0.1:9999");
+    assert_eq!(cfg.database_url, "mysql://db.test:3306/glance");
+    assert_eq!(cfg.database_ssl_ca.as_deref(), Some("/tmp/ca.pem"));
+    assert_eq!(cfg.database_max_connections, 64);
+    assert_eq!(
+        cfg.cors_allowed_origins,
+        vec!["https://a.test", "https://b.test"]
+    );
+    assert_eq!(
+        cfg.enabled_backends,
+        vec![
+            ("fast".to_string(), "rbd".to_string()),
+            ("archive".to_string(), "file".to_string()),
+        ]
+    );
+    assert_eq!(cfg.default_backend, "fast");
+    assert!(cfg.show_image_direct_url);
+    assert_eq!(cfg.worker_id, "env-worker");
+}
+
+#[test]
+fn loads_from_file_and_validates_errors() {
+    let tmp_path = std::env::temp_dir().join("glance_config_test_sample.conf");
+    fs::write(
+        &tmp_path,
+        "[keystone_authtoken]\nauth_url = https://keystone.test\n",
+    )
+    .expect("write temp config");
+    let cfg = GlanceConfig::from_file(&tmp_path).expect("load from file");
+    let _ = fs::remove_file(&tmp_path);
+    assert_eq!(
+        cfg.keystone_auth_url.as_deref(),
+        Some("https://keystone.test")
+    );
+
+    let mut bad_tls = GlanceConfig::default();
+    bad_tls.tls_cert_file = Some("/tmp/cert.pem".to_string());
+    assert!(matches!(bad_tls.validate(), Err(ConfigError::Validation(_))));
+
+    let mut bad_algo = GlanceConfig::default();
+    bad_algo.hashing_algorithm = "rot13".to_string();
+    assert!(matches!(
+        bad_algo.validate(),
+        Err(ConfigError::Validation(_))
+    ));
+
+    let mut zero_pool = GlanceConfig::default();
+    zero_pool.database_max_connections = 0;
+    assert!(matches!(
+        zero_pool.validate(),
+        Err(ConfigError::Validation(_))
+    ));
+}

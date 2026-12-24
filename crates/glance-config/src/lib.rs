@@ -1,0 +1,685 @@
+//! Configuration parser and environment override loader for `glance-rs`.
+//!
+//! Provides a pure-Rust, case-insensitive, multi-value INI parser compatible
+//! with OpenStack `glance-api.conf` files, along with `GLANCE_*` environment
+//! variable overrides and validation.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use thiserror::Error;
+
+/// Default network bind address for the Glance API server.
+pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:9292";
+/// Default database connection pool size.
+pub const DEFAULT_DATABASE_MAX_CONNECTIONS: u32 = 16;
+/// Default Keystone token cache TTL in seconds.
+pub const DEFAULT_TOKEN_CACHE_TTL_SECS: u64 = 300;
+/// Default Glance store backend name.
+pub const DEFAULT_BACKEND: &str = "file";
+/// Default filesystem store data directory.
+pub const DEFAULT_FILESYSTEM_STORE_DATADIR: &str = "/var/lib/glance/images";
+/// Default staging directory for interoperable image import.
+pub const DEFAULT_STAGING_DIR: &str = "/var/lib/glance/staging";
+/// Default tasks working directory.
+pub const DEFAULT_TASKS_WORK_DIR: &str = "/var/lib/glance/tasks_work_dir";
+/// Default Ceph RBD pool name.
+pub const DEFAULT_RBD_STORE_POOL: &str = "images";
+/// Default Ceph configuration file path.
+pub const DEFAULT_RBD_STORE_CEPH_CONF: &str = "/etc/ceph/ceph.conf";
+/// Default image hashing algorithm.
+pub const DEFAULT_HASHING_ALGORITHM: &str = "sha512";
+/// Default maximum image size (1 TiB).
+pub const DEFAULT_IMAGE_SIZE_CAP: u64 = 1_099_511_627_776;
+/// Default maximum image cache size (10 GiB).
+pub const DEFAULT_IMAGE_CACHE_MAX_SIZE: u64 = 10_737_418_240;
+/// Default worker identifier.
+pub const DEFAULT_WORKER_ID: &str = "glance-rs";
+
+/// PyMySQL-specific URL query parameters stripped when normalizing database URLs.
+const PYMYSQL_STRIPPED_PARAMS: &[&str] = &[
+    "charset",
+    "read_timeout",
+    "write_timeout",
+    "connect_timeout",
+    "ssl_verify_cert",
+    "ssl_verify_identity",
+    "ssl_disabled",
+    "binary_prefix",
+    "use_unicode",
+    "sql_traditional_mode",
+    "autocommit",
+    "unix_socket",
+    "ssl_ca",
+    "ssl-ca",
+    "ssl_cert",
+    "ssl_key",
+];
+
+/// Supported image hashing algorithms.
+const VALID_HASHING_ALGORITHMS: &[&str] = &["sha512", "sha384", "sha256", "sha1", "md5"];
+
+/// Errors returned while loading, parsing, or validating [`GlanceConfig`].
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Reading a configuration file failed.
+    #[error("failed to read configuration file: {0}")]
+    Io(#[from] std::io::Error),
+    /// Parsing a configuration value or INI line failed.
+    #[error("configuration parse error: {0}")]
+    Parse(String),
+    /// Configuration validation failed.
+    #[error("configuration validation error: {0}")]
+    Validation(String),
+}
+
+/// Complete runtime configuration for `glance-rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlanceConfig {
+    /// Socket address the API server binds to.
+    pub bind_addr: String,
+    /// Optional public endpoint URL advertised in API version documents.
+    pub public_endpoint: Option<String>,
+    /// Normalized SQL database connection URL.
+    pub database_url: String,
+    /// Optional TLS CA bundle path for database connections.
+    pub database_ssl_ca: Option<String>,
+    /// Maximum number of pooled database connections.
+    pub database_max_connections: u32,
+    /// Keystone v3 authentication URL.
+    pub keystone_auth_url: Option<String>,
+    /// Optional TLS CA bundle path for Keystone connections.
+    pub keystone_ssl_ca: Option<String>,
+    /// TTL in seconds for cached Keystone token validations.
+    pub token_cache_ttl_secs: u64,
+    /// Optional TLS server certificate file path (PEM).
+    pub tls_cert_file: Option<String>,
+    /// Optional TLS server private key file path (PEM).
+    pub tls_key_file: Option<String>,
+    /// Allowed CORS origins (empty by default).
+    pub cors_allowed_origins: Vec<String>,
+    /// Enabled storage backends as `(name, backend_type)` pairs.
+    pub enabled_backends: Vec<(String, String)>,
+    /// Default storage backend name.
+    pub default_backend: String,
+    /// Directory backing the filesystem image store.
+    pub filesystem_store_datadir: String,
+    /// Directory backing the interoperable image import staging store.
+    pub staging_dir: String,
+    /// Directory backing the tasks store working area.
+    pub tasks_work_dir: String,
+    /// Ceph RBD pool name for images.
+    pub rbd_store_pool: String,
+    /// Optional Ceph RBD user name.
+    pub rbd_store_user: Option<String>,
+    /// Path to the Ceph configuration file.
+    pub rbd_store_ceph_conf: String,
+    /// Whether to expose `direct_url` on image responses.
+    pub show_image_direct_url: bool,
+    /// Whether to expose multiple `locations` on image responses.
+    pub show_multiple_locations: bool,
+    /// Whether the interoperable image import API is enabled.
+    pub enable_image_import: bool,
+    /// Enabled image import methods.
+    pub enabled_import_methods: Vec<String>,
+    /// Digest algorithm used for `os_hash_algo` / `os_hash_value`.
+    pub hashing_algorithm: String,
+    /// Maximum allowed image size in bytes.
+    pub image_size_cap: u64,
+    /// Maximum allowed local image cache size in bytes.
+    pub image_cache_max_size: u64,
+    /// Identifier for this Glance worker instance.
+    pub worker_id: String,
+}
+
+impl Default for GlanceConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            public_endpoint: None,
+            database_url: String::new(),
+            database_ssl_ca: None,
+            database_max_connections: DEFAULT_DATABASE_MAX_CONNECTIONS,
+            keystone_auth_url: None,
+            keystone_ssl_ca: None,
+            token_cache_ttl_secs: DEFAULT_TOKEN_CACHE_TTL_SECS,
+            tls_cert_file: None,
+            tls_key_file: None,
+            cors_allowed_origins: Vec::new(),
+            enabled_backends: Vec::new(),
+            default_backend: DEFAULT_BACKEND.to_string(),
+            filesystem_store_datadir: DEFAULT_FILESYSTEM_STORE_DATADIR.to_string(),
+            staging_dir: DEFAULT_STAGING_DIR.to_string(),
+            tasks_work_dir: DEFAULT_TASKS_WORK_DIR.to_string(),
+            rbd_store_pool: DEFAULT_RBD_STORE_POOL.to_string(),
+            rbd_store_user: None,
+            rbd_store_ceph_conf: DEFAULT_RBD_STORE_CEPH_CONF.to_string(),
+            show_image_direct_url: false,
+            show_multiple_locations: false,
+            enable_image_import: true,
+            enabled_import_methods: vec![
+                "glance-direct".to_string(),
+                "web-download".to_string(),
+                "copy-image".to_string(),
+            ],
+            hashing_algorithm: DEFAULT_HASHING_ALGORITHM.to_string(),
+            image_size_cap: DEFAULT_IMAGE_SIZE_CAP,
+            image_cache_max_size: DEFAULT_IMAGE_CACHE_MAX_SIZE,
+            worker_id: DEFAULT_WORKER_ID.to_string(),
+        }
+    }
+}
+
+impl GlanceConfig {
+    /// Load configuration from an INI file on disk.
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(path)?;
+        Self::from_str_ini(&content)
+    }
+
+    /// Parse configuration from an INI string compatible with `glance-api.conf`.
+    pub fn from_str_ini(content: &str) -> Result<Self, ConfigError> {
+        let sections = parse_ini(content)?;
+        let mut cfg = Self::default();
+
+        // [DEFAULT]
+        let bind_host = get_last(&sections, "default", "bind_host");
+        let bind_port = get_last(&sections, "default", "bind_port");
+        if bind_host.is_some() || bind_port.is_some() {
+            let host = bind_host.as_deref().unwrap_or("0.0.0.0");
+            let port = bind_port.as_deref().unwrap_or("9292");
+            cfg.bind_addr = format_host_port(host, port);
+        }
+        if let Some(addr) = get_last(&sections, "default", "bind_addr") {
+            cfg.bind_addr = addr;
+        }
+        if let Some(v) = get_last(&sections, "default", "public_endpoint") {
+            cfg.public_endpoint = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "default", "enabled_backends") {
+            cfg.enabled_backends = parse_enabled_backends(&v)?;
+        }
+        if let Some(v) = get_last(&sections, "default", "show_image_direct_url") {
+            cfg.show_image_direct_url = parse_bool(&v, "DEFAULT.show_image_direct_url")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "show_multiple_locations") {
+            cfg.show_multiple_locations = parse_bool(&v, "DEFAULT.show_multiple_locations")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "enable_image_import") {
+            cfg.enable_image_import = parse_bool(&v, "DEFAULT.enable_image_import")?;
+        }
+        if let Some(values) = get_all(&sections, "default", "enabled_import_methods") {
+            cfg.enabled_import_methods = split_multi_values(values);
+        }
+        if let Some(v) = get_last(&sections, "default", "hashing_algorithm") {
+            cfg.hashing_algorithm = v.to_ascii_lowercase();
+        }
+        if let Some(v) = get_last(&sections, "default", "image_size_cap") {
+            cfg.image_size_cap = parse_u64(&v, "DEFAULT.image_size_cap")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "image_cache_max_size") {
+            cfg.image_cache_max_size = parse_u64(&v, "DEFAULT.image_cache_max_size")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "worker_id") {
+            cfg.worker_id = v;
+        }
+        if let Some(v) = get_last(&sections, "default", "cert_file") {
+            cfg.tls_cert_file = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "default", "key_file") {
+            cfg.tls_key_file = non_empty_opt(v);
+        }
+
+        // [ssl]
+        if let Some(v) = get_last(&sections, "ssl", "cert_file") {
+            cfg.tls_cert_file = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "ssl", "key_file") {
+            cfg.tls_key_file = non_empty_opt(v);
+        }
+
+        // [database]
+        if let Some(v) = get_last(&sections, "database", "connection") {
+            let (normalized, extracted_ca) = normalize_database_url(&v);
+            cfg.database_url = normalized;
+            if extracted_ca.is_some() {
+                cfg.database_ssl_ca = extracted_ca;
+            }
+        }
+        if let Some(v) = get_last(&sections, "database", "ssl_ca") {
+            cfg.database_ssl_ca = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "database", "max_pool_size")
+            .or_else(|| get_last(&sections, "database", "max_connections"))
+        {
+            cfg.database_max_connections = parse_u32(&v, "database.max_pool_size")?;
+        }
+
+        // [keystone_authtoken]
+        if let Some(v) = get_last(&sections, "keystone_authtoken", "www_authenticate_uri")
+            .or_else(|| get_last(&sections, "keystone_authtoken", "auth_url"))
+        {
+            cfg.keystone_auth_url = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "keystone_authtoken", "cafile") {
+            cfg.keystone_ssl_ca = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "keystone_authtoken", "token_cache_time") {
+            cfg.token_cache_ttl_secs = parse_u64(&v, "keystone_authtoken.token_cache_time")?;
+        }
+
+        // [cors]
+        if let Some(values) = get_all(&sections, "cors", "allowed_origin") {
+            cfg.cors_allowed_origins = split_multi_values(values);
+        }
+
+        // [glance_store]
+        if let Some(v) = get_last(&sections, "glance_store", "default_backend") {
+            cfg.default_backend = v;
+        }
+        if let Some(v) = get_last(&sections, "glance_store", "filesystem_store_datadir") {
+            cfg.filesystem_store_datadir = v;
+        }
+        if let Some(v) = get_last(&sections, "glance_store", "rbd_store_pool") {
+            cfg.rbd_store_pool = v;
+        }
+        if let Some(v) = get_last(&sections, "glance_store", "rbd_store_user") {
+            cfg.rbd_store_user = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "glance_store", "rbd_store_ceph_conf") {
+            cfg.rbd_store_ceph_conf = v;
+        }
+
+        // [os_glance_staging_store]
+        if let Some(v) = get_last(&sections, "os_glance_staging_store", "filesystem_store_datadir")
+        {
+            cfg.staging_dir = v;
+        }
+
+        // [os_glance_tasks_store]
+        if let Some(v) = get_last(&sections, "os_glance_tasks_store", "filesystem_store_datadir") {
+            cfg.tasks_work_dir = v;
+        }
+
+        Ok(cfg)
+    }
+
+    /// Apply `GLANCE_*` overrides from the current process environment.
+    pub fn apply_env_overrides(&mut self) -> Result<(), ConfigError> {
+        self.apply_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Apply `GLANCE_*` overrides using a custom lookup function.
+    ///
+    /// This avoids mutating global process environment state in tests.
+    pub fn apply_env_with<F>(&mut self, lookup: F) -> Result<(), ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(v) = lookup("GLANCE_BIND_ADDR") {
+            self.bind_addr = v;
+        }
+        if let Some(v) = lookup("GLANCE_PUBLIC_ENDPOINT") {
+            self.public_endpoint = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_DATABASE_URL") {
+            let (normalized, extracted_ca) = normalize_database_url(&v);
+            self.database_url = normalized;
+            if extracted_ca.is_some() {
+                self.database_ssl_ca = extracted_ca;
+            }
+        }
+        if let Some(v) = lookup("GLANCE_DATABASE_SSL_CA") {
+            self.database_ssl_ca = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_DATABASE_MAX_CONNECTIONS") {
+            self.database_max_connections = parse_u32(&v, "GLANCE_DATABASE_MAX_CONNECTIONS")?;
+        }
+        if let Some(v) = lookup("GLANCE_KEYSTONE_AUTH_URL") {
+            self.keystone_auth_url = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_KEYSTONE_SSL_CA") {
+            self.keystone_ssl_ca = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_TOKEN_CACHE_TTL_SECS") {
+            self.token_cache_ttl_secs = parse_u64(&v, "GLANCE_TOKEN_CACHE_TTL_SECS")?;
+        }
+        if let Some(v) = lookup("GLANCE_TLS_CERT_FILE") {
+            self.tls_cert_file = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_TLS_KEY_FILE") {
+            self.tls_key_file = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_CORS_ALLOWED_ORIGINS") {
+            self.cors_allowed_origins = split_csv(&v);
+        }
+        if let Some(v) = lookup("GLANCE_ENABLED_BACKENDS") {
+            self.enabled_backends = parse_enabled_backends(&v)?;
+        }
+        if let Some(v) = lookup("GLANCE_DEFAULT_BACKEND") {
+            self.default_backend = v;
+        }
+        if let Some(v) = lookup("GLANCE_FILESYSTEM_STORE_DATADIR") {
+            self.filesystem_store_datadir = v;
+        }
+        if let Some(v) = lookup("GLANCE_STAGING_DIR") {
+            self.staging_dir = v;
+        }
+        if let Some(v) = lookup("GLANCE_TASKS_WORK_DIR") {
+            self.tasks_work_dir = v;
+        }
+        if let Some(v) = lookup("GLANCE_RBD_STORE_POOL") {
+            self.rbd_store_pool = v;
+        }
+        if let Some(v) = lookup("GLANCE_RBD_STORE_USER") {
+            self.rbd_store_user = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_RBD_STORE_CEPH_CONF") {
+            self.rbd_store_ceph_conf = v;
+        }
+        if let Some(v) = lookup("GLANCE_SHOW_IMAGE_DIRECT_URL") {
+            self.show_image_direct_url = parse_bool(&v, "GLANCE_SHOW_IMAGE_DIRECT_URL")?;
+        }
+        if let Some(v) = lookup("GLANCE_SHOW_MULTIPLE_LOCATIONS") {
+            self.show_multiple_locations = parse_bool(&v, "GLANCE_SHOW_MULTIPLE_LOCATIONS")?;
+        }
+        if let Some(v) = lookup("GLANCE_ENABLE_IMAGE_IMPORT") {
+            self.enable_image_import = parse_bool(&v, "GLANCE_ENABLE_IMAGE_IMPORT")?;
+        }
+        if let Some(v) = lookup("GLANCE_ENABLED_IMPORT_METHODS") {
+            self.enabled_import_methods = split_csv(&v);
+        }
+        if let Some(v) = lookup("GLANCE_HASHING_ALGORITHM") {
+            self.hashing_algorithm = v.to_ascii_lowercase();
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_SIZE_CAP") {
+            self.image_size_cap = parse_u64(&v, "GLANCE_IMAGE_SIZE_CAP")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_CACHE_MAX_SIZE") {
+            self.image_cache_max_size = parse_u64(&v, "GLANCE_IMAGE_CACHE_MAX_SIZE")?;
+        }
+        if let Some(v) = lookup("GLANCE_WORKER_ID") {
+            self.worker_id = v;
+        }
+
+        Ok(())
+    }
+
+    /// Validate that configuration values are consistent and usable.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.bind_addr.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "bind_addr must not be empty".to_string(),
+            ));
+        }
+        if self.database_max_connections == 0 {
+            return Err(ConfigError::Validation(
+                "database_max_connections must be greater than 0".to_string(),
+            ));
+        }
+        if self.tls_cert_file.is_some() != self.tls_key_file.is_some() {
+            return Err(ConfigError::Validation(
+                "tls_cert_file and tls_key_file must both be configured together".to_string(),
+            ));
+        }
+        if self.default_backend.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "default_backend must not be empty".to_string(),
+            ));
+        }
+        if !VALID_HASHING_ALGORITHMS.contains(&self.hashing_algorithm.as_str()) {
+            return Err(ConfigError::Validation(format!(
+                "unsupported hashing_algorithm '{}'",
+                self.hashing_algorithm
+            )));
+        }
+        if self.image_size_cap == 0 {
+            return Err(ConfigError::Validation(
+                "image_size_cap must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+type IniSections = HashMap<String, HashMap<String, Vec<String>>>;
+
+fn parse_ini(content: &str) -> Result<IniSections, ConfigError> {
+    let mut sections: IniSections = HashMap::new();
+    let mut current_section = "default".to_string();
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(end) = rest.find(']') else {
+                return Err(ConfigError::Parse(format!(
+                    "line {}: unterminated section header",
+                    idx + 1
+                )));
+            };
+            let name = rest[..end].trim().to_ascii_lowercase();
+            if name.is_empty() {
+                return Err(ConfigError::Parse(format!(
+                    "line {}: empty section header",
+                    idx + 1
+                )));
+            }
+            current_section = name;
+            sections.entry(current_section.clone()).or_default();
+            continue;
+        }
+
+        let sep_pos = line.find('=').or_else(|| line.find(':'));
+        let Some(pos) = sep_pos else {
+            return Err(ConfigError::Parse(format!(
+                "line {}: expected key=value pair",
+                idx + 1
+            )));
+        };
+
+        let key = line[..pos].trim().to_ascii_lowercase();
+        let value = strip_quotes(line[pos + 1..].trim()).to_string();
+        if key.is_empty() {
+            return Err(ConfigError::Parse(format!(
+                "line {}: empty key name",
+                idx + 1
+            )));
+        }
+
+        sections
+            .entry(current_section.clone())
+            .or_default()
+            .entry(key)
+            .or_default()
+            .push(value);
+    }
+
+    Ok(sections)
+}
+
+fn strip_quotes(value: &str) -> &str {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn get_all<'a>(sections: &'a IniSections, section: &str, key: &str) -> Option<&'a [String]> {
+    sections
+        .get(section)
+        .and_then(|s| s.get(key))
+        .map(Vec::as_slice)
+}
+
+fn get_last(sections: &IniSections, section: &str, key: &str) -> Option<String> {
+    get_all(sections, section, key).and_then(|vals| vals.last().cloned())
+}
+
+fn non_empty_opt(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn format_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn split_csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn split_multi_values(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in values {
+        for item in entry.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn parse_enabled_backends(value: &str) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut out = Vec::new();
+    for item in value.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, kind)) = trimmed.split_once(':') else {
+            return Err(ConfigError::Parse(format!(
+                "invalid enabled_backends entry '{trimmed}', expected 'name:type'"
+            )));
+        };
+        let name = name.trim();
+        let kind = kind.trim();
+        if name.is_empty() || kind.is_empty() {
+            return Err(ConfigError::Parse(format!(
+                "invalid enabled_backends entry '{trimmed}', expected non-empty 'name:type'"
+            )));
+        }
+        out.push((name.to_string(), kind.to_string()));
+    }
+    Ok(out)
+}
+
+fn parse_bool(value: &str, key: &str) -> Result<bool, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(ConfigError::Parse(format!(
+            "invalid boolean '{other}' for {key}"
+        ))),
+    }
+}
+
+fn parse_u32(value: &str, key: &str) -> Result<u32, ConfigError> {
+    value
+        .trim()
+        .parse::<u32>()
+        .map_err(|e| ConfigError::Parse(format!("invalid integer '{value}' for {key}: {e}")))
+}
+
+fn parse_u64(value: &str, key: &str) -> Result<u64, ConfigError> {
+    value
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| ConfigError::Parse(format!("invalid integer '{value}' for {key}: {e}")))
+}
+
+/// Normalize a SQLAlchemy database URL for use with `sqlx`.
+///
+/// Converts `mysql+pymysql://` to `mysql://`, extracts `ssl_ca` (if present),
+/// and strips PyMySQL-specific query parameters.
+fn normalize_database_url(raw: &str) -> (String, Option<String>) {
+    let url = if let Some(rest) = raw.strip_prefix("mysql+pymysql://") {
+        format!("mysql://{rest}")
+    } else {
+        raw.to_string()
+    };
+
+    let Some((base, query)) = url.split_once('?') else {
+        return (url, None);
+    };
+
+    let mut ssl_ca = None;
+    let mut kept_params = Vec::new();
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key_lower = k.to_ascii_lowercase();
+        if key_lower == "ssl_ca" || key_lower == "ssl-ca" {
+            let decoded = percent_decode(v);
+            if !decoded.is_empty() {
+                ssl_ca = Some(decoded);
+            }
+            continue;
+        }
+        if PYMYSQL_STRIPPED_PARAMS.contains(&key_lower.as_str()) {
+            continue;
+        }
+        kept_params.push(pair);
+    }
+
+    let normalized = if kept_params.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept_params.join("&"))
+    };
+
+    (normalized, ssl_ca)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
