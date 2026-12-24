@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/glance-config",
+    "crates/glance-policy",
+    "crates/glance-auth",
+    "crates/glance-notify",
+    "crates/glance-store",
+    "crates/glance-db",
+    "crates/glance-api",
+    "crates/glance-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+md-5 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["derive", "mysql", "runtime-tokio", "tls-rustls-ring", "chrono", "uuid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync", "fs", "io-util", "process"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+glance-config = { path = "crates/glance-config" }
+glance-policy = { path = "crates/glance-policy" }
+glance-auth = { path = "crates/glance-auth" }
+glance-notify = { path = "crates/glance-notify" }
+glance-store = { path = "crates/glance-store" }
+glance-db = { path = "crates/glance-db" }
