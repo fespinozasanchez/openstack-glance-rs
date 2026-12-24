@@ -26,8 +26,16 @@ pub async fn image_schema() -> impl IntoResponse {
             "owner": { "type": ["null", "string"] },
             "size": { "type": ["null", "integer"] },
             "virtual_size": { "type": ["null", "integer"] },
-            "container_format": { "type": ["null", "string"] },
-            "disk_format": { "type": ["null", "string"] },
+            "container_format": {
+                "type": ["null", "string"],
+                "description": "Format of the container",
+                "enum": [null, "ami", "ari", "aki", "bare", "ovf", "ova", "docker", "compressed"]
+            },
+            "disk_format": {
+                "type": ["null", "string"],
+                "description": "Format of the disk",
+                "enum": [null, "ami", "ari", "aki", "vhd", "vhdx", "vmdk", "raw", "qcow2", "vdi", "ploop", "iso"]
+            },
             "min_ram": { "type": "integer" },
             "min_disk": { "type": "integer" },
             "created_at": { "type": "string" },
