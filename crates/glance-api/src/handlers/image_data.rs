@@ -13,7 +13,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use glance_db::NewLocation;
-use glance_db::images::{get_image as db_get_image, set_image_data_meta, set_image_status};
+use glance_db::images::{
+    get_image as db_get_image, set_image_data_meta, set_image_status, transition_image_status,
+};
 use glance_db::locations::add_location;
 use glance_store::{STREAM_CHANNEL_CAPACITY, StoreError};
 use http_body::{Body as HttpBody, Frame};
@@ -155,7 +157,7 @@ pub async fn upload_image(
         &image_to_policy_target(&img, None),
     )?;
 
-    if img.status != "queued" && img.status != "saving" {
+    if img.status != "queued" {
         return Err(ApiError::conflict(format!(
             "Image '{image_id}' cannot receive data in status '{}'",
             img.status
@@ -186,6 +188,13 @@ pub async fn upload_image(
         state.stores.default_store()?
     };
 
+    // Atomically claim the image row (queued -> saving) to prevent concurrent uploads.
+    if !transition_image_status(db.pool(), &image_id, "queued", "saving").await? {
+        return Err(ApiError::conflict(format!(
+            "Image '{image_id}' is no longer in 'queued' status"
+        )));
+    }
+
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let pump = spawn_request_body_pump(body, tx);
 
@@ -199,21 +208,44 @@ pub async fn upload_image(
         )
         .await;
     let _ = pump.await;
-    let stored = stored?;
+    let stored = match stored {
+        Ok(obj) => obj,
+        Err(err) => {
+            tracing::error!(image_id = %image_id, error = %err, "store upload failed; reverting status to queued");
+            if let Err(revert_err) = set_image_status(db.pool(), &image_id, "queued").await {
+                tracing::error!(
+                    image_id = %image_id,
+                    error = %revert_err,
+                    "failed to revert image status to queued after store error"
+                );
+            }
+            return Err(err.into());
+        }
+    };
 
     let meta = json!({ "store": store.name() }).to_string();
-    add_location(
+    if let Err(err) = add_location(
         db.pool(),
         &NewLocation {
             image_id: image_id.clone(),
-            value: stored.uri,
+            value: stored.uri.clone(),
             meta_data: Some(meta),
             status: "active".to_string(),
         },
     )
-    .await?;
+    .await
+    {
+        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to record image location; cleaning up store object");
+        if let Err(del_err) = store.delete(&stored.uri).await {
+            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+        }
+        if let Err(revert_err) = set_image_status(db.pool(), &image_id, "queued").await {
+            tracing::error!(image_id = %image_id, error = %revert_err, "failed to revert image status to queued");
+        }
+        return Err(err.into());
+    }
 
-    set_image_data_meta(
+    if let Err(err) = set_image_data_meta(
         db.pool(),
         &image_id,
         stored.size as i64,
@@ -222,7 +254,17 @@ pub async fn upload_image(
         &stored.os_hash_value,
         "active",
     )
-    .await?;
+    .await
+    {
+        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to update image metadata; cleaning up store object");
+        if let Err(del_err) = store.delete(&stored.uri).await {
+            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+        }
+        if let Err(revert_err) = set_image_status(db.pool(), &image_id, "killed").await {
+            tracing::error!(image_id = %image_id, error = %revert_err, "failed to mark image status as killed");
+        }
+        return Err(err.into());
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -245,6 +287,13 @@ pub async fn stage_image(
         "upload_image",
         &image_to_policy_target(&img, None),
     )?;
+
+    if img.status != "queued" && img.status != "uploading" {
+        return Err(ApiError::conflict(format!(
+            "Image '{image_id}' cannot be staged in status '{}'",
+            img.status
+        )));
+    }
 
     glance_store::validate_image_id(&image_id)?;
 

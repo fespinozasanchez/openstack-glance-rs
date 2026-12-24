@@ -95,13 +95,40 @@ pub async fn update_namespace(
 }
 
 pub async fn delete_namespace(pool: &MySqlPool, namespace: &str) -> Result<(), DbError> {
-    let res = sqlx::query("DELETE FROM metadef_namespaces WHERE namespace = ?")
-        .bind(namespace)
-        .execute(pool)
-        .await?;
-    if res.rows_affected() == 0 {
+    let mut tx = pool.begin().await?;
+
+    let ns_id: Option<i32> =
+        sqlx::query_scalar("SELECT id FROM metadef_namespaces WHERE namespace = ?")
+            .bind(namespace)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let Some(ns_id) = ns_id else {
         return Err(DbError::NotFound(format!("metadef namespace '{namespace}'")));
-    }
+    };
+
+    sqlx::query("DELETE FROM metadef_namespace_resource_types WHERE namespace_id = ?")
+        .bind(ns_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM metadef_properties WHERE namespace_id = ?")
+        .bind(ns_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM metadef_objects WHERE namespace_id = ?")
+        .bind(ns_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM metadef_tags WHERE namespace_id = ?")
+        .bind(ns_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM metadef_namespaces WHERE id = ?")
+        .bind(ns_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -145,14 +172,62 @@ pub async fn create_resource_type(
     Ok(row)
 }
 
+pub async fn get_resource_type(
+    pool: &MySqlPool,
+    name: &str,
+) -> Result<MetadefResourceTypeView, DbError> {
+    let row = sqlx::query_as::<_, MetadefResourceTypeView>(
+        "SELECT id, name, protected, created_at, updated_at \
+         FROM metadef_resource_types WHERE name = ?",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    row.ok_or_else(|| DbError::NotFound(format!("metadef resource type '{name}'")))
+}
+
+pub async fn count_resource_type_associations(
+    pool: &MySqlPool,
+    resource_type_id: i32,
+) -> Result<i64, DbError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM metadef_namespace_resource_types WHERE resource_type_id = ?",
+    )
+    .bind(resource_type_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
 pub async fn delete_resource_type(pool: &MySqlPool, name: &str) -> Result<(), DbError> {
-    let res = sqlx::query("DELETE FROM metadef_resource_types WHERE name = ?")
-        .bind(name)
-        .execute(pool)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(DbError::NotFound(format!("metadef resource type '{name}'")));
+    let mut tx = pool.begin().await?;
+    let rt = sqlx::query_as::<_, MetadefResourceTypeView>(
+        "SELECT id, name, protected, created_at, updated_at \
+         FROM metadef_resource_types WHERE name = ?",
+    )
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| DbError::NotFound(format!("metadef resource type '{name}'")))?;
+
+    let assoc_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM metadef_namespace_resource_types WHERE resource_type_id = ?",
+    )
+    .bind(rt.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if assoc_count > 0 {
+        return Err(DbError::Conflict(format!(
+            "metadef resource type '{name}' is still associated with {assoc_count} namespace(s)"
+        )));
     }
+
+    sqlx::query("DELETE FROM metadef_resource_types WHERE id = ?")
+        .bind(rt.id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

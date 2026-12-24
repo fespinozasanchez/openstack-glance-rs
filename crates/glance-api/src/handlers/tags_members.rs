@@ -177,6 +177,12 @@ pub async fn update_member(
         "modify_member",
         &image_to_policy_target(&img, Some(member_id.clone())),
     )?;
+    if !matches!(req.status.as_str(), "pending" | "accepted" | "rejected") {
+        return Err(ApiError::bad_request(format!(
+            "Invalid member status '{}': expected pending|accepted|rejected",
+            req.status
+        )));
+    }
     let updated = db_update_member(
         db.pool(),
         &image_id,

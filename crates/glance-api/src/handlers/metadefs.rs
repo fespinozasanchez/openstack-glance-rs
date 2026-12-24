@@ -7,12 +7,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use glance_db::metadefs::{
-    create_metadef_tag, create_namespace, create_namespace_resource_type, create_object,
-    create_property, create_resource_type, delete_metadef_tag, delete_namespace,
-    delete_namespace_resource_type, delete_object, delete_property, delete_resource_type,
-    get_namespace, list_all_namespace_resource_types, list_metadef_tags,
-    list_namespace_resource_types, list_namespaces, list_objects, list_properties,
-    list_resource_types, update_namespace, update_object, update_property,
+    count_resource_type_associations, create_metadef_tag, create_namespace,
+    create_namespace_resource_type, create_object, create_property, create_resource_type,
+    delete_metadef_tag, delete_namespace, delete_namespace_resource_type, delete_object,
+    delete_property, delete_resource_type, get_namespace, get_resource_type,
+    list_all_namespace_resource_types, list_metadef_tags, list_namespace_resource_types,
+    list_namespaces, list_objects, list_properties, list_resource_types, update_namespace,
+    update_object, update_property,
 };
 use glance_db::{
     MetadefNamespaceResourceTypeView, MetadefNamespaceView, MetadefObjectView,
@@ -181,6 +182,18 @@ pub async fn delete_resource_type_handler(
         &PolicyTarget::default(),
     )?;
     let db = state.require_db()?;
+    let rt = get_resource_type(db.pool(), &name).await?;
+    if rt.protected {
+        return Err(ApiError::forbidden(format!(
+            "Metadef resource type '{name}' is protected and cannot be deleted"
+        )));
+    }
+    let assoc_count = count_resource_type_associations(db.pool(), rt.id).await?;
+    if assoc_count > 0 {
+        return Err(ApiError::conflict(format!(
+            "Metadef resource type '{name}' is still associated with {assoc_count} namespace(s)"
+        )));
+    }
     delete_resource_type(db.pool(), &name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -474,6 +487,12 @@ pub async fn delete_namespace_handler(
         &PolicyTarget::default(),
     )?;
     let db = state.require_db()?;
+    let ns = get_namespace(db.pool(), &namespace).await?;
+    if ns.protected.unwrap_or(false) {
+        return Err(ApiError::forbidden(format!(
+            "Metadef namespace '{namespace}' is protected and cannot be deleted"
+        )));
+    }
     delete_namespace(db.pool(), &namespace).await?;
     Ok(StatusCode::NO_CONTENT)
 }

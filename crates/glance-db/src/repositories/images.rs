@@ -88,8 +88,13 @@ pub async fn list_images(
         qb.push(
             " AND EXISTS (SELECT 1 FROM image_members m WHERE m.image_id = i.id AND m.deleted = 0 AND m.member = ",
         )
-        .push_bind(member_id)
-        .push(")");
+        .push_bind(member_id);
+        if let Some(ms) = &filters.member_status
+            && ms != "all"
+        {
+            qb.push(" AND m.status = ").push_bind(ms);
+        }
+        qb.push(")");
     }
     if let Some(marker) = &filters.marker {
         qb.push(" AND i.id > ").push_bind(marker);
@@ -290,6 +295,8 @@ pub async fn update_image(
 
 pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbError> {
     let now = Utc::now().naive_utc();
+    let mut tx = pool.begin().await?;
+
     let res = sqlx::query(
         "UPDATE images SET status = 'deleted', deleted = 1, deleted_at = ?, updated_at = ? \
          WHERE id = ? AND deleted = 0",
@@ -297,7 +304,7 @@ pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbErro
     .bind(now)
     .bind(now)
     .bind(image_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     if res.rows_affected() == 0 {
@@ -311,7 +318,7 @@ pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbErro
     .bind(now)
     .bind(now)
     .bind(image_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -321,7 +328,7 @@ pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbErro
     .bind(now)
     .bind(now)
     .bind(image_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -331,10 +338,46 @@ pub async fn delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbErro
     .bind(now)
     .bind(now)
     .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE image_members SET deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE image_id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Atomically transitions an image's status from `from_status` to `to_status`.
+///
+/// Returns `Ok(true)` if the row was updated, or `Ok(false)` if the image did not
+/// match `from_status` (or does not exist / is deleted).
+pub async fn transition_image_status(
+    pool: &MySqlPool,
+    image_id: &str,
+    from_status: &str,
+    to_status: &str,
+) -> Result<bool, DbError> {
+    let now = Utc::now().naive_utc();
+    let res = sqlx::query(
+        "UPDATE images SET status = ?, updated_at = ? \
+         WHERE id = ? AND status = ? AND deleted = 0",
+    )
+    .bind(to_status)
+    .bind(now)
+    .bind(image_id)
+    .bind(from_status)
     .execute(pool)
     .await?;
 
-    Ok(())
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn set_image_status(

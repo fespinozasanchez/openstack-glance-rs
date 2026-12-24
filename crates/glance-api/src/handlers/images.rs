@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use glance_db::images::{
     create_image as db_create_image, delete_image as db_delete_image, get_image as db_get_image,
-    list_images as db_list_images, set_image_data_meta, set_image_status,
+    list_images as db_list_images, set_image_data_meta, set_image_status, transition_image_status,
     update_image as db_update_image,
 };
 use glance_db::locations::{add_location, delete_location_by_store, list_locations};
@@ -279,6 +279,12 @@ pub async fn list_images(
             "size_max" => size_max = v.parse::<i64>().ok(),
             "checksum" => checksum_filter = Some(v.clone()),
             "member_status" => {
+                if !matches!(v.as_str(), "pending" | "accepted" | "rejected" | "all") {
+                    return Err(ApiError::bad_request(format!(
+                        "Invalid member_status '{v}': expected pending|accepted|rejected|all"
+                    )));
+                }
+                filters.member_status = Some(v.clone());
                 if !identity.is_admin {
                     filters.member_id = Some(identity.project_id.clone());
                 }
@@ -616,8 +622,25 @@ pub async fn delete_image(
     }
 
     for loc in &existing.locations {
-        if let Ok(store) = state.stores.by_uri(&loc.value) {
-            let _ = store.delete(&loc.value).await;
+        match state.stores.by_uri(&loc.value) {
+            Ok(store) => {
+                if let Err(err) = store.delete(&loc.value).await {
+                    tracing::warn!(
+                        image_id = %image_id,
+                        uri = %loc.value,
+                        error = %err,
+                        "failed to delete image data from store"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    image_id = %image_id,
+                    uri = %loc.value,
+                    error = %err,
+                    "no store available to delete image location"
+                );
+            }
         }
     }
 
@@ -690,21 +713,15 @@ pub async fn import_image(
         return Err(ApiError::bad_request("Image import is disabled"));
     }
 
-    let data = match req.method.name.as_str() {
-        "glance-direct" => {
-            let staging_path = std::path::PathBuf::from(&state.config.staging_dir).join(&image_id);
-            let bytes = tokio::fs::read(&staging_path).await.map_err(|e| {
-                ApiError::bad_request(format!("Failed to read staged image data: {e}"))
-            })?;
-            let _ = tokio::fs::remove_file(&staging_path).await;
-            bytes::Bytes::from(bytes)
-        }
+    let expected_from = match req.method.name.as_str() {
+        "glance-direct" => "uploading",
         "web-download" => {
-            let uri = req.method.uri.as_deref().ok_or_else(|| {
-                ApiError::bad_request("web-download import requires method.uri")
-            })?;
-            let http = HttpStore::new("web-download")?;
-            http.get(uri).await?
+            if req.method.uri.is_none() {
+                return Err(ApiError::bad_request(
+                    "web-download import requires method.uri",
+                ));
+            }
+            "queued"
         }
         other => {
             return Err(ApiError::bad_request(format!(
@@ -713,29 +730,112 @@ pub async fn import_image(
         }
     };
 
+    if img.status != expected_from {
+        return Err(ApiError::conflict(format!(
+            "Image '{image_id}' cannot be imported via '{}' in status '{}'",
+            req.method.name, img.status
+        )));
+    }
+
     let target_store = if let Some(name) = req.stores.first() {
         state.stores.get(name)?
     } else {
         state.stores.default_store()?
     };
 
-    let stored = target_store
+    if !transition_image_status(db.pool(), &image_id, expected_from, "saving").await? {
+        return Err(ApiError::conflict(format!(
+            "Image '{image_id}' is no longer in '{expected_from}' status"
+        )));
+    }
+
+    let data_res: Result<bytes::Bytes, ApiError> = match req.method.name.as_str() {
+        "glance-direct" => {
+            let staging_path = std::path::PathBuf::from(&state.config.staging_dir).join(&image_id);
+            match tokio::fs::read(&staging_path).await {
+                Ok(bytes) => {
+                    if let Err(rm_err) = tokio::fs::remove_file(&staging_path).await {
+                        tracing::warn!(
+                            image_id = %image_id,
+                            path = %staging_path.display(),
+                            error = %rm_err,
+                            "failed to remove staged image file"
+                        );
+                    }
+                    Ok(bytes::Bytes::from(bytes))
+                }
+                Err(e) => Err(ApiError::bad_request(format!(
+                    "Failed to read staged image data: {e}"
+                ))),
+            }
+        }
+        "web-download" => {
+            let uri = req.method.uri.as_deref().unwrap_or_default();
+            match HttpStore::new("web-download") {
+                Ok(http) => http.get(uri).await.map_err(ApiError::from),
+                Err(e) => Err(e.into()),
+            }
+        }
+        other => Err(ApiError::bad_request(format!(
+            "Unsupported import method '{other}'"
+        ))),
+    };
+
+    let data = match data_res {
+        Ok(d) => d,
+        Err(err) => {
+            if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
+                tracing::error!(
+                    image_id = %image_id,
+                    error = %revert_err,
+                    "failed to revert image status after import read error"
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    let stored = match target_store
         .put(&image_id, data, &state.config.hashing_algorithm)
-        .await?;
+        .await
+    {
+        Ok(obj) => obj,
+        Err(err) => {
+            tracing::error!(image_id = %image_id, error = %err, "store put failed during import; reverting status");
+            if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
+                tracing::error!(
+                    image_id = %image_id,
+                    error = %revert_err,
+                    "failed to revert image status after import store error"
+                );
+            }
+            return Err(err.into());
+        }
+    };
 
     let meta = json!({ "store": target_store.name() }).to_string();
-    add_location(
+    if let Err(err) = add_location(
         db.pool(),
         &NewLocation {
             image_id: image_id.clone(),
-            value: stored.uri,
+            value: stored.uri.clone(),
             meta_data: Some(meta),
             status: "active".to_string(),
         },
     )
-    .await?;
+    .await
+    {
+        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to record imported image location; cleaning up store object");
+        if let Err(del_err) = target_store.delete(&stored.uri).await {
+            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+        }
+        if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
+            tracing::error!(image_id = %image_id, error = %revert_err, "failed to revert image status");
+        }
+        return Err(err.into());
+    }
 
-    set_image_data_meta(
+    if let Err(err) = set_image_data_meta(
         db.pool(),
         &image_id,
         stored.size as i64,
@@ -744,7 +844,17 @@ pub async fn import_image(
         &stored.os_hash_value,
         "active",
     )
-    .await?;
+    .await
+    {
+        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to update imported image metadata; cleaning up store object");
+        if let Err(del_err) = target_store.delete(&stored.uri).await {
+            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+        }
+        if let Err(revert_err) = set_image_status(db.pool(), &image_id, "killed").await {
+            tracing::error!(image_id = %image_id, error = %revert_err, "failed to mark image status as killed");
+        }
+        return Err(err.into());
+    }
 
     Ok(StatusCode::ACCEPTED)
 }
@@ -897,6 +1007,12 @@ pub async fn reactivate_image(
         "reactivate",
         &image_to_policy_target(&img, None),
     )?;
+    if img.status != "deactivated" && img.status != "active" {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to reactivate image in status '{}'",
+            img.status
+        )));
+    }
     set_image_status(db.pool(), &image_id, "active").await?;
     Ok(StatusCode::NO_CONTENT)
 }

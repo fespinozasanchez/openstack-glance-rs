@@ -73,6 +73,7 @@ pub struct ImageFilters {
     pub os_hidden: Option<bool>,
     pub tag: Option<String>,
     pub member_id: Option<String>,
+    pub member_status: Option<String>,
     pub limit: Option<i64>,
     pub marker: Option<String>,
     pub sort_key: Option<String>,
