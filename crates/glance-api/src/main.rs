@@ -100,6 +100,8 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -151,7 +153,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let (Some(cert), Some(key)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
         let tls_config = RustlsConfig::from_pem_file(cert, key).await?;
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();

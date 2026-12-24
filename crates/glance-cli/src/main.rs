@@ -136,6 +136,8 @@ fn run_doctor(cfg: &GlanceConfig) -> (bool, Vec<DoctorCheck>) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
 
     match cli.command {

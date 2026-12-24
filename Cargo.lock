@@ -746,6 +746,7 @@ dependencies = [
  "clap",
  "glance-config",
  "glance-db",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
