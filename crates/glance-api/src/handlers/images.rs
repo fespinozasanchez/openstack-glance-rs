@@ -183,6 +183,9 @@ pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
                     }
                     "owner" => patch.owner = value.as_str().map(ToOwned::to_owned),
                     "virtual_size" => patch.virtual_size = value.as_i64(),
+                    "tags" => {
+                        // Handled separately by patch_image against image_tags table.
+                    }
                     "id" | "created_at" | "updated_at" | "checksum" | "size" | "os_hash_algo"
                     | "os_hash_value" | "status" => {
                         return Err(ApiError::forbidden(format!(
@@ -530,8 +533,56 @@ pub async fn patch_image(
     }
 
     let updated = db_update_image(db.pool(), &image_id, &patch).await?;
+
+    // Apply JSON Patch ops targeting /tags against the image_tags table (used by openstack CLI).
+    let mut tags_changed = false;
+    for op_val in ops {
+        if op_val.get("path").and_then(Value::as_str) != Some("/tags") {
+            continue;
+        }
+        let op = op_val.get("op").and_then(Value::as_str).unwrap_or("");
+        match op {
+            "add" | "replace" => {
+                let desired: Vec<String> = op_val
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| ApiError::bad_request("tags must be an array of strings"))?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect();
+                for old_tag in &existing.tags {
+                    if !desired.contains(old_tag) {
+                        let _ = glance_db::repositories::tags::delete_tag(
+                            db.pool(),
+                            &image_id,
+                            old_tag,
+                        )
+                        .await;
+                    }
+                }
+                for t in &desired {
+                    glance_db::repositories::tags::add_tag(db.pool(), &image_id, t).await?;
+                }
+                tags_changed = true;
+            }
+            "remove" => {
+                for old_tag in &existing.tags {
+                    let _ =
+                        glance_db::repositories::tags::delete_tag(db.pool(), &image_id, old_tag)
+                            .await;
+                }
+                tags_changed = true;
+            }
+            _ => {}
+        }
+    }
+    let final_img = if tags_changed {
+        db_get_image(db.pool(), &image_id).await?
+    } else {
+        updated
+    };
     let body = image_to_json(
-        &updated,
+        &final_img,
         state.config.show_image_direct_url,
         state.config.show_multiple_locations,
     );
