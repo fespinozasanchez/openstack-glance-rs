@@ -716,6 +716,7 @@ dependencies = [
  "glance-notify",
  "glance-policy",
  "glance-store",
+ "http-body",
  "rustls",
  "serde",
  "serde_json",

@@ -10,9 +10,14 @@ use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use sha2::{Sha256, Sha384, Sha512};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
+
+/// Bounded chunk size for streaming image reads (1 MiB).
+pub const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+/// Bounded channel depth for streaming backpressure (4 MiB in flight max).
+pub const STREAM_CHANNEL_CAPACITY: usize = 4;
 
 /// Number of bytes in 1 GiB (used to convert Cinder volume sizes).
 const BYTES_PER_GIB: u64 = 1_073_741_824;
@@ -171,6 +176,114 @@ pub trait ImageStore: Send + Sync {
     async fn get(&self, uri: &str) -> Result<Bytes, StoreError>;
     async fn delete(&self, uri: &str) -> Result<(), StoreError>;
     async fn get_size(&self, uri: &str) -> Result<u64, StoreError>;
+
+    /// Stream image bytes into the store with bounded memory.
+    ///
+    /// Drivers handling multi-GB images (`file`, `rbd`) override this to stream
+    /// directly to disk or subprocess stdin while hashing incrementally.
+    async fn put_stream(
+        &self,
+        image_id: &str,
+        mut rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+        size_hint: Option<u64>,
+        max_size: u64,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        let mut buf = match size_hint {
+            Some(hint) if hint <= max_size && hint <= 64 * 1024 * 1024 => {
+                Vec::with_capacity(hint as usize)
+            }
+            _ => Vec::new(),
+        };
+        while let Some(chunk) = rx.recv().await {
+            let chunk = chunk?;
+            let new_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+            if new_len > max_size {
+                return Err(StoreError::Invalid(format!(
+                    "uploaded image exceeds configured image_size_cap ({max_size} bytes)"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        self.put(image_id, Bytes::from(buf), hash_algo).await
+    }
+
+    /// Stream image bytes out of the store with bounded memory.
+    ///
+    /// Returns `(chunk_receiver, optional_content_length)`.
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let data = self.get(uri).await?;
+        let len = data.len() as u64;
+        let (tx, rx) = mpsc::channel(1);
+        let _ = tx.send(Ok(data)).await;
+        Ok((rx, Some(len)))
+    }
+}
+
+/// Incremental single-pass MD5 + multihash hasher for streaming uploads.
+pub struct StreamingHasher {
+    md5: Md5,
+    algo: &'static str,
+    sha256: Option<Sha256>,
+    sha384: Option<Sha384>,
+    sha512: Option<Sha512>,
+    size: u64,
+}
+
+impl StreamingHasher {
+    pub fn new(algo: &str) -> Self {
+        let normalized = algo.trim().to_ascii_lowercase();
+        let (algo_used, sha256, sha384, sha512) = match normalized.as_str() {
+            "sha256" => ("sha256", Some(Sha256::new()), None, None),
+            "sha384" => ("sha384", None, Some(Sha384::new()), None),
+            "md5" => ("md5", None, None, None),
+            _ => ("sha512", None, None, Some(Sha512::new())),
+        };
+        Self {
+            md5: Md5::new(),
+            algo: algo_used,
+            sha256,
+            sha384,
+            sha512,
+            size: 0,
+        }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.md5.update(chunk);
+        if let Some(h) = &mut self.sha256 {
+            h.update(chunk);
+        }
+        if let Some(h) = &mut self.sha384 {
+            h.update(chunk);
+        }
+        if let Some(h) = &mut self.sha512 {
+            h.update(chunk);
+        }
+        self.size = self.size.saturating_add(chunk.len() as u64);
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Returns `(size, md5_hex, algo_used, hash_hex)`.
+    pub fn finalize(self) -> (u64, String, String, String) {
+        let md5_hex = hex::encode(self.md5.finalize());
+        let hash_hex = if let Some(h) = self.sha256 {
+            hex::encode(h.finalize())
+        } else if let Some(h) = self.sha384 {
+            hex::encode(h.finalize())
+        } else if let Some(h) = self.sha512 {
+            hex::encode(h.finalize())
+        } else {
+            md5_hex.clone()
+        };
+        (self.size, md5_hex, self.algo.to_string(), hash_hex)
+    }
 }
 
 /// Computes MD5 and the requested multihash digest for image data.
@@ -341,6 +454,116 @@ impl ImageStore for FileStore {
             }
         })?;
         Ok(meta.len())
+    }
+
+    async fn put_stream(
+        &self,
+        image_id: &str,
+        mut rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+        _size_hint: Option<u64>,
+        max_size: u64,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        tokio::fs::create_dir_all(&self.datadir)
+            .await
+            .map_err(|e| StoreError::Io(format!("failed to create datadir: {e}")))?;
+
+        let dest = self.datadir.join(image_id);
+        let tmp = self.datadir.join(format!(".{image_id}.tmp"));
+        let mut file = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| StoreError::Io(format!("failed to create temp image file: {e}")))?;
+
+        let mut hasher = StreamingHasher::new(hash_algo);
+        while let Some(chunk) = rx.recv().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(e);
+                }
+            };
+            if hasher.size().saturating_add(chunk.len() as u64) > max_size {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(StoreError::Invalid(format!(
+                    "uploaded image exceeds configured image_size_cap ({max_size} bytes)"
+                )));
+            }
+            if let Err(e) = file.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(StoreError::Io(format!(
+                    "failed to write temp image file: {e}"
+                )));
+            }
+            hasher.update(&chunk);
+        }
+
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(StoreError::Io(format!(
+                "failed to flush temp image file: {e}"
+            )));
+        }
+        drop(file);
+
+        tokio::fs::rename(&tmp, &dest)
+            .await
+            .map_err(|e| StoreError::Io(format!("failed to finalize image file: {e}")))?;
+
+        let (size, checksum_md5, os_hash_algo, os_hash_value) = hasher.finalize();
+        Ok(StoredObject {
+            uri: self.uri_for(image_id),
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let path = self.resolve_uri(uri)?;
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(uri.to_string())
+            } else {
+                StoreError::Io(format!("failed to stat '{uri}': {e}"))
+            }
+        })?;
+        let mut file = tokio::fs::File::open(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(uri.to_string())
+            } else {
+                StoreError::Io(format!("failed to open '{uri}': {e}"))
+            }
+        })?;
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "failed to read '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((rx, Some(meta.len())))
     }
 }
 
@@ -742,6 +965,139 @@ impl ImageStore for RbdCliStore {
         Err(StoreError::Io(format!(
             "could not parse size from rbd info output for '{uri}'"
         )))
+    }
+
+    async fn put_stream(
+        &self,
+        image_id: &str,
+        mut rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+        _size_hint: Option<u64>,
+        max_size: u64,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(&self.pool)?;
+        validate_image_id(image_id)?;
+
+        let spec = format!("{}/{}", self.pool, image_id);
+        let uri = format!("rbd://{spec}");
+        let mut child = self
+            .base_command()
+            .args(["import", "--image-format", "2", "-", &spec])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| self.map_spawn_err(e))?;
+
+        let mut hasher = StreamingHasher::new(hash_algo);
+        let mut stream_err: Option<StoreError> = None;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            while let Some(chunk) = rx.recv().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_err = Some(e);
+                        break;
+                    }
+                };
+                if hasher.size().saturating_add(chunk.len() as u64) > max_size {
+                    stream_err = Some(StoreError::Invalid(format!(
+                        "uploaded image exceeds configured image_size_cap ({max_size} bytes)"
+                    )));
+                    break;
+                }
+                if let Err(e) = stdin.write_all(&chunk).await {
+                    stream_err = Some(StoreError::Io(format!(
+                        "failed to stream data to rbd: {e}"
+                    )));
+                    break;
+                }
+                hasher.update(&chunk);
+            }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        }
+
+        if let Some(err) = stream_err {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = self.delete(&uri).await;
+            return Err(err);
+        }
+
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| StoreError::Io(format!("rbd import failed: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = self.delete(&uri).await;
+            return Err(StoreError::Io(format!("rbd import failed: {stderr}")));
+        }
+
+        let (size, checksum_md5, os_hash_algo, os_hash_value) = hasher.finalize();
+        Ok(StoredObject {
+            uri,
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let spec = self.parse_image_spec(uri)?;
+        let size_hint = self.get_size(uri).await.ok();
+
+        let mut child = self
+            .base_command()
+            .args(["export", &spec, "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| self.map_spawn_err(e))?;
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return Err(StoreError::Io("rbd export stdout pipe unavailable".into()));
+        };
+
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+            let mut client_closed = false;
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "rbd export read failed for '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        client_closed = true;
+                        break;
+                    }
+                }
+            }
+            if client_closed {
+                let _ = child.kill().await;
+            }
+            let _ = child.wait().await;
+        });
+
+        Ok((rx, size_hint))
     }
 }
 

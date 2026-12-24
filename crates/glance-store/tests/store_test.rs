@@ -373,3 +373,64 @@ async fn unconfigured_cinder_swift_and_s3_return_unsupported() {
         Err(StoreError::Unsupported(_))
     ));
 }
+
+#[tokio::test]
+async fn file_store_streams_multi_chunk_hashes_and_enforces_max_size() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-store-stream-test-{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let store = FileStore::new("file", &dir);
+
+    let chunk_a = vec![b'A'; 1024 * 1024]; // 1 MiB
+    let chunk_b = vec![b'B'; 1024 * 1024]; // 1 MiB
+    let chunk_c = vec![b'C'; 512 * 1024]; // 512 KiB
+    let mut full = Vec::with_capacity(chunk_a.len() + chunk_b.len() + chunk_c.len());
+    full.extend_from_slice(&chunk_a);
+    full.extend_from_slice(&chunk_b);
+    full.extend_from_slice(&chunk_c);
+    let (exp_md5, exp_algo, exp_hash) = compute_hashes(&full, "sha512");
+
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let ca = Bytes::from(chunk_a);
+    let cb = Bytes::from(chunk_b);
+    let cc = Bytes::from(chunk_c);
+    tokio::spawn(async move {
+        tx.send(Ok(ca)).await.unwrap();
+        tx.send(Ok(cb)).await.unwrap();
+        tx.send(Ok(cc)).await.unwrap();
+    });
+
+    let stored = store
+        .put_stream("stream-1", rx, None, 10 * 1024 * 1024, "sha512")
+        .await
+        .unwrap();
+    assert_eq!(stored.size, full.len() as u64);
+    assert_eq!(stored.checksum_md5, exp_md5);
+    assert_eq!(stored.os_hash_algo, exp_algo);
+    assert_eq!(stored.os_hash_value, exp_hash);
+
+    let (mut get_rx, size_hint) = store.get_stream(&stored.uri).await.unwrap();
+    assert_eq!(size_hint, Some(full.len() as u64));
+    let mut downloaded = Vec::new();
+    while let Some(item) = get_rx.recv().await {
+        downloaded.extend_from_slice(&item.unwrap());
+    }
+    assert_eq!(downloaded, full);
+
+    // Enforce max_size mid-stream and leave no temp/final file behind
+    let (tx2, rx2) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        let _ = tx2.send(Ok(Bytes::from(vec![1u8; 2048]))).await;
+    });
+    let err = store
+        .put_stream("stream-too-big", rx2, None, 1024, "sha512")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Invalid(_)));
+    assert!(!dir.join("stream-too-big").exists());
+    assert!(!dir.join(".stream-too-big.tmp").exists());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

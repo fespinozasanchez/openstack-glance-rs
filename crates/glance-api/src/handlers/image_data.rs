@@ -1,13 +1,25 @@
-//! Image binary data upload, download, and staging handlers.
+//! Image binary data streaming upload, download, and staging handlers.
+//!
+//! Uses bounded `mpsc` channels (`STREAM_CHANNEL_CAPACITY` × `STREAM_CHUNK_SIZE`)
+//! so multi-GB images (e.g. 8 GiB+ templates) stream end-to-end with O(1) RAM.
 
-use axum::extract::{Path, State};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use glance_db::NewLocation;
 use glance_db::images::{get_image as db_get_image, set_image_data_meta, set_image_status};
 use glance_db::locations::add_location;
+use glance_store::{STREAM_CHANNEL_CAPACITY, StoreError};
+use http_body::{Body as HttpBody, Frame};
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 
 use crate::auth::{authenticate, authorize, image_to_policy_target};
 use crate::error::ApiError;
@@ -15,7 +27,66 @@ use crate::state::AppState;
 
 const X_IMAGE_META_STORE: &str = "x-image-meta-store";
 
-/// `GET /v2/images/{id}/file` — stream image bytes or `204` if no data is stored.
+/// Thin `http_body::Body` adapter around a bounded `mpsc::Receiver` of byte chunks.
+struct MpscBody {
+    rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+}
+
+impl HttpBody for MpscBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(std::io::Error::other(e)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn spawn_request_body_pump(
+    mut body: Body,
+    tx: mpsc::Sender<Result<Bytes, StoreError>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            match next {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && tx.send(Ok(data)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    let _ = tx
+                        .send(Err(StoreError::Io(format!(
+                            "failed reading request body stream: {e}"
+                        ))))
+                        .await;
+                    break;
+                }
+                None => break,
+            }
+        }
+    })
+}
+
+/// `GET /v2/images/{id}/file` — stream image bytes with O(1) memory or `204` if empty.
 pub async fn download_image(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -42,14 +113,17 @@ pub async fn download_image(
     };
 
     let store = state.stores.by_uri(&loc.value)?;
-    let data = store.get(&loc.value).await?;
+    let (rx, size_hint) = store.get_stream(&loc.value).await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Ok(len_val) = HeaderValue::from_str(&data.len().to_string()) {
+    let content_len = size_hint.or_else(|| img.size.and_then(|s| u64::try_from(s).ok()));
+    if let Some(len) = content_len
+        && let Ok(len_val) = HeaderValue::from_str(&len.to_string())
+    {
         resp_headers.insert(header::CONTENT_LENGTH, len_val);
     }
     if let Some(checksum) = &img.checksum
@@ -58,16 +132,19 @@ pub async fn download_image(
         resp_headers.insert("content-md5", md5_val);
     }
 
-    Ok((StatusCode::OK, resp_headers, data).into_response())
+    let body = Body::new(MpscBody { rx });
+    Ok((StatusCode::OK, resp_headers, body).into_response())
 }
 
-/// `PUT /v2/images/{id}/file` — upload image bytes to the selected or default store.
+/// `PUT /v2/images/{id}/file` — stream image bytes to the selected or default store.
 pub async fn upload_image(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(image_id): Path<String>,
-    body: Bytes,
+    req: Request,
 ) -> Result<impl IntoResponse, ApiError> {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
@@ -85,9 +162,16 @@ pub async fn upload_image(
         )));
     }
 
-    if (body.len() as u64) > state.config.image_size_cap {
-        return Err(ApiError::bad_request(
-            "Uploaded image exceeds configured image_size_cap",
+    let size_hint = parse_content_length(&headers);
+    if let Some(len) = size_hint
+        && len > state.config.image_size_cap
+    {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Uploaded image ({len} bytes) exceeds configured image_size_cap ({} bytes)",
+                state.config.image_size_cap
+            ),
         ));
     }
 
@@ -102,9 +186,20 @@ pub async fn upload_image(
         state.stores.default_store()?
     };
 
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let pump = spawn_request_body_pump(body, tx);
+
     let stored = store
-        .put(&image_id, body, &state.config.hashing_algorithm)
-        .await?;
+        .put_stream(
+            &image_id,
+            rx,
+            size_hint,
+            state.config.image_size_cap,
+            &state.config.hashing_algorithm,
+        )
+        .await;
+    let _ = pump.await;
+    let stored = stored?;
 
     let meta = json!({ "store": store.name() }).to_string();
     add_location(
@@ -132,13 +227,15 @@ pub async fn upload_image(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `PUT /v2/images/{id}/stage` — stage image bytes for interoperable import.
+/// `PUT /v2/images/{id}/stage` — stream image bytes to staging dir for interoperable import.
 pub async fn stage_image(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(image_id): Path<String>,
-    body: Bytes,
+    req: Request,
 ) -> Result<impl IntoResponse, ApiError> {
+    let (parts, mut body) = req.into_parts();
+    let headers = parts.headers;
+
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
@@ -151,9 +248,15 @@ pub async fn stage_image(
 
     glance_store::validate_image_id(&image_id)?;
 
-    if (body.len() as u64) > state.config.image_size_cap {
-        return Err(ApiError::bad_request(
-            "Staged image exceeds configured image_size_cap",
+    if let Some(len) = parse_content_length(&headers)
+        && len > state.config.image_size_cap
+    {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Staged image ({len} bytes) exceeds configured image_size_cap ({} bytes)",
+                state.config.image_size_cap
+            ),
         ));
     }
 
@@ -163,9 +266,57 @@ pub async fn stage_image(
         .map_err(|e| ApiError::internal(format!("Failed to create staging dir: {e}")))?;
 
     let dest = staging_dir.join(&image_id);
-    tokio::fs::write(&dest, &body)
+    let tmp = staging_dir.join(format!(".{image_id}.tmp"));
+    let mut file = tokio::fs::File::create(&tmp)
         .await
-        .map_err(|e| ApiError::internal(format!("Failed to write staged image: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("Failed to create staged image temp file: {e}")))?;
+
+    let mut written: u64 = 0;
+    loop {
+        let next = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        match next {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if written.saturating_add(data.len() as u64) > state.config.image_size_cap {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(ApiError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "Staged image exceeds configured image_size_cap ({} bytes)",
+                                state.config.image_size_cap
+                            ),
+                        ));
+                    }
+                    if let Err(e) = file.write_all(&data).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(ApiError::internal(format!(
+                            "Failed to write staged image: {e}"
+                        )));
+                    }
+                    written = written.saturating_add(data.len() as u64);
+                }
+            }
+            Some(Err(e)) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(ApiError::internal(format!(
+                    "Failed reading staged image stream: {e}"
+                )));
+            }
+            None => break,
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed to flush staged image: {e}")))?;
+    drop(file);
+
+    tokio::fs::rename(&tmp, &dest)
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed to finalize staged image: {e}")))?;
 
     set_image_status(db.pool(), &image_id, "uploading").await?;
     Ok(StatusCode::NO_CONTENT)
