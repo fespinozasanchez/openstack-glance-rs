@@ -50,22 +50,22 @@ RUN touch crates/glance-config/src/lib.rs \
           crates/glance-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl
 
-RUN mkdir -p /rootfs/usr/local/bin \
-             /rootfs/etc/ssl/certs \
-             /rootfs/etc/glance/certs \
-             /rootfs/var/lib/glance/staging \
-             /rootfs/var/lib/glance/tasks_work_dir \
-             /rootfs/var/lib/glance/images \
-             /rootfs/var/log/kolla/glance \
-    && cp /src/target/x86_64-unknown-linux-musl/release/glance-rs /rootfs/usr/local/bin/glance-rs \
-    && cp /src/target/x86_64-unknown-linux-musl/release/glance-rs-manage /rootfs/usr/local/bin/glance-rs-manage \
-    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
-    && echo "glance:x:42415:42415:glance:/nonexistent:/sbin/nologin" > /rootfs/etc/passwd \
-    && echo "glance:x:42415:" > /rootfs/etc/group \
-    && chown -R 42415:42415 /rootfs/etc/glance /rootfs/var/lib/glance /rootfs/var/log/kolla/glance
+FROM debian:bookworm-slim AS runtime
 
-FROM scratch AS runtime
-COPY --from=builder /rootfs /
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+         ca-certificates \
+         ceph-common \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 42415 glance \
+    && useradd -u 42415 -g 42415 -d /nonexistent -s /usr/sbin/nologin glance \
+    && mkdir -p /etc/glance/certs /etc/ceph /var/lib/glance/staging /var/lib/glance/tasks_work_dir /var/lib/glance/images /var/log/kolla/glance \
+    && chown -R 42415:42415 /etc/glance /var/lib/glance /var/log/kolla/glance
+
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/glance-rs /usr/local/bin/glance-rs
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/glance-rs-manage /usr/local/bin/glance-rs-manage
+
 USER 42415:42415
 EXPOSE 9292
 ENTRYPOINT ["/usr/local/bin/glance-rs"]
