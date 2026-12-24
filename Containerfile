@@ -50,19 +50,25 @@ RUN touch crates/glance-config/src/lib.rs \
           crates/glance-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl
 
-FROM debian:bookworm-slim AS runtime
+# Extract ONLY the `rbd` binary (Ceph 19 Squid) and its minimal musl shared libraries (no shell, no python, no apk)
+FROM alpine:3.21 AS rbd-extractor
+RUN apk add --no-cache ceph19-common ca-certificates \
+    && mkdir -p /rootfs/usr/local/bin /rootfs/usr/bin /rootfs/lib /rootfs/usr/lib \
+                /rootfs/etc/ssl/certs /rootfs/etc/glance/certs /rootfs/etc/ceph \
+                /rootfs/var/lib/glance/staging /rootfs/var/lib/glance/tasks_work_dir \
+                /rootfs/var/lib/glance/images /rootfs/var/log/kolla/glance /rootfs/tmp \
+    && cp /usr/bin/rbd /rootfs/usr/bin/rbd \
+    && for lib in $(ldd /usr/bin/rbd | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | sort -u); do \
+         cp -L --parents "$lib" /rootfs/; \
+       done \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
+    && echo "glance:x:42415:42415:glance:/nonexistent:/sbin/nologin" > /rootfs/etc/passwd \
+    && echo "glance:x:42415:" > /rootfs/etc/group \
+    && chmod 1777 /rootfs/tmp \
+    && chown -R 42415:42415 /rootfs/etc/glance /rootfs/var/lib/glance /rootfs/var/log/kolla/glance
 
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends \
-         ca-certificates \
-         ceph-common \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 42415 glance \
-    && useradd -u 42415 -g 42415 -d /nonexistent -s /usr/sbin/nologin glance \
-    && mkdir -p /etc/glance/certs /etc/ceph /var/lib/glance/staging /var/lib/glance/tasks_work_dir /var/lib/glance/images /var/log/kolla/glance \
-    && chown -R 42415:42415 /etc/glance /var/lib/glance /var/log/kolla/glance
-
+FROM scratch AS runtime
+COPY --from=rbd-extractor /rootfs /
 COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/glance-rs /usr/local/bin/glance-rs
 COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/glance-rs-manage /usr/local/bin/glance-rs-manage
 
