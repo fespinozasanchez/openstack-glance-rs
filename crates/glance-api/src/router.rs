@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -134,12 +134,16 @@ pub fn build_app(state: AppState) -> Router {
             "/v2/images/{id}/actions/reactivate",
             post(images::reactivate_image),
         )
-        // Image binary data
-        .route(
-            "/v2/images/{id}/file",
-            get(image_data::download_image).put(image_data::upload_image),
+        // Image binary data (Axum default 2 MiB limit disabled; enforced by config.image_size_cap)
+        .merge(
+            Router::new()
+                .route(
+                    "/v2/images/{id}/file",
+                    get(image_data::download_image).put(image_data::upload_image),
+                )
+                .route("/v2/images/{id}/stage", put(image_data::stage_image))
+                .layer(DefaultBodyLimit::disable()),
         )
-        .route("/v2/images/{id}/stage", put(image_data::stage_image))
         // Tags & members
         .route(
             "/v2/images/{id}/tags/{tag}",

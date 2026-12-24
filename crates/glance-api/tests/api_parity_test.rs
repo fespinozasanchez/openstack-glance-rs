@@ -161,3 +161,28 @@ fn json_patch_helper_supports_add_replace_remove_and_blocks_readonly() {
     let err = apply_json_patch(&readonly_ops).expect_err("readonly field must fail");
     assert_eq!(err.status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn upload_and_stage_routes_allow_bodies_over_2mib() {
+    let app = test_app(GlanceConfig::default());
+    let payload = vec![0u8; 3 * 1024 * 1024]; // 3 MiB > Axum default 2 MiB limit
+
+    for uri in [
+        "/v2/images/test-id/file",
+        "/v2/images/test-id/stage",
+    ] {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header("X-Auth-Token", "admin-token")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(payload.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{uri} rejected a 3 MiB upload with 413 Payload Too Large"
+        );
+    }
+}

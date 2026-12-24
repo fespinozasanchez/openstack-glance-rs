@@ -151,6 +151,12 @@ pub async fn stage_image(
 
     glance_store::validate_image_id(&image_id)?;
 
+    if (body.len() as u64) > state.config.image_size_cap {
+        return Err(ApiError::bad_request(
+            "Staged image exceeds configured image_size_cap",
+        ));
+    }
+
     let staging_dir = std::path::PathBuf::from(&state.config.staging_dir);
     tokio::fs::create_dir_all(&staging_dir)
         .await
