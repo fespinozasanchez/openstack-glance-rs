@@ -394,6 +394,7 @@ impl GlanceConfig {
         }
         if let Some(v) = lookup("GLANCE_ENABLED_BACKENDS") {
             self.enabled_backends = parse_enabled_backends(&v)?;
+            self.populate_backend_configs_from_env(&lookup);
         }
         if let Some(v) = lookup("GLANCE_DEFAULT_BACKEND") {
             self.default_backend = v;
@@ -442,6 +443,62 @@ impl GlanceConfig {
         }
 
         Ok(())
+    }
+
+    fn populate_backend_configs_from_env<F>(&mut self, lookup: &F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        const KNOWN_BACKEND_KEYS: &[&str] = &[
+            "filesystem_store_datadir",
+            "rbd_store_pool",
+            "rbd_store_user",
+            "rbd_store_ceph_conf",
+            "cinder_endpoint",
+            "cinder_volume_type",
+            "cinder_use_multipath",
+            "cinder_catalog_info",
+            "cinder_ca_certificates_file",
+            "cinder_auth_token",
+            "swift_store_container",
+            "swift_store_endpoint",
+            "swift_store_auth_address",
+            "swift_store_user",
+            "swift_store_key",
+            "swift_store_multi_tenant",
+            "swift_store_cacert",
+            "swift_store_auth_token",
+            "s3_store_host",
+            "s3_store_bucket",
+            "s3_store_access_key",
+            "s3_store_secret_key",
+            "s3_store_region",
+            "s3_store_region_name",
+            "s3_store_large_object_size",
+            "s3_store_large_object_chunk_size",
+            "s3_store_cacert",
+            "http_allow_private_ips",
+            "endpoint",
+            "ca_file",
+            "store_description",
+        ];
+
+        for (backend_name, _kind) in &self.enabled_backends {
+            let section_key = backend_name.to_ascii_lowercase();
+            let env_prefix = format!(
+                "GLANCE_BACKEND_{}_",
+                backend_name
+                    .to_ascii_uppercase()
+                    .replace(['-', '.'], "_")
+            );
+            let entry = self.backend_configs.entry(section_key).or_default();
+            for key in KNOWN_BACKEND_KEYS {
+                let env_key = format!("{env_prefix}{}", key.to_ascii_uppercase());
+                if let Some(val) = lookup(&env_key) {
+                    entry.insert((*key).to_string(), val);
+                }
+            }
+        }
     }
 
     /// Validate that configuration values are consistent and usable.

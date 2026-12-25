@@ -154,6 +154,8 @@ fn applies_env_overrides_via_lookup() {
     env.insert("GLANCE_DATABASE_MAX_CONNECTIONS", "64");
     env.insert("GLANCE_CORS_ALLOWED_ORIGINS", "https://a.test, https://b.test");
     env.insert("GLANCE_ENABLED_BACKENDS", "fast:rbd, archive:file");
+    env.insert("GLANCE_BACKEND_FAST_RBD_STORE_POOL", "nvme_images");
+    env.insert("GLANCE_BACKEND_ARCHIVE_FILESYSTEM_STORE_DATADIR", "/srv/archive");
     env.insert("GLANCE_DEFAULT_BACKEND", "fast");
     env.insert("GLANCE_SHOW_IMAGE_DIRECT_URL", "true");
     env.insert("GLANCE_WORKER_ID", "env-worker");
@@ -176,6 +178,16 @@ fn applies_env_overrides_via_lookup() {
             ("fast".to_string(), "rbd".to_string()),
             ("archive".to_string(), "file".to_string()),
         ]
+    );
+    assert_eq!(
+        cfg.backend_configs["fast"].get("rbd_store_pool").map(String::as_str),
+        Some("nvme_images")
+    );
+    assert_eq!(
+        cfg.backend_configs["archive"]
+            .get("filesystem_store_datadir")
+            .map(String::as_str),
+        Some("/srv/archive")
     );
     assert_eq!(cfg.default_backend, "fast");
     assert!(cfg.show_image_direct_url);
