@@ -34,6 +34,19 @@ async fn static_validator_accepts_known_and_rejects_unknown_tokens() {
         validator.validate("").await,
         Err(AuthError::Unauthorized(_))
     ));
+
+    let mut map = std::collections::HashMap::new();
+    map.insert("tok-map".to_string(), sample_identity());
+    let from_map = StaticTokenValidator::from_map(map);
+    let mapped = from_map
+        .validate("tok-map")
+        .await
+        .expect("token inserted via from_map must validate");
+    assert_eq!(mapped.user_id, "user-1");
+    assert!(matches!(
+        from_map.validate("tok-unknown").await,
+        Err(AuthError::Unauthorized(_))
+    ));
 }
 
 #[tokio::test]

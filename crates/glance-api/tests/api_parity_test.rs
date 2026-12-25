@@ -160,6 +160,129 @@ fn json_patch_helper_supports_add_replace_remove_and_blocks_readonly() {
     let readonly_ops = vec![json!({ "op": "replace", "path": "/checksum", "value": "abc" })];
     let err = apply_json_patch(&readonly_ops).expect_err("readonly field must fail");
     assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+    // Reject empty and nested patch paths
+    assert_eq!(
+        apply_json_patch(&[json!({ "op": "replace", "path": "/", "value": "x" })])
+            .expect_err("empty patch path must fail")
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        apply_json_patch(&[json!({ "op": "replace", "path": "/a/b", "value": "x" })])
+            .expect_err("nested patch path must fail")
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Allow removing nullable core fields, reject removing non-nullable core fields
+    for field in ["/name", "/disk_format", "/container_format"] {
+        assert!(
+            apply_json_patch(&[json!({ "op": "remove", "path": field })]).is_ok(),
+            "removing {field} should be allowed"
+        );
+    }
+    assert_eq!(
+        apply_json_patch(&[json!({ "op": "remove", "path": "/visibility" })])
+            .expect_err("removing /visibility must fail")
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
+    use chrono::NaiveDateTime;
+    use glance_api::auth::{identity_to_policy_ctx, image_to_policy_target, owner_target};
+    use glance_api::handlers::images::image_to_json;
+    use glance_db::{ImageView, LocationView};
+    use std::collections::BTreeMap;
+
+    let dt = NaiveDateTime::parse_from_str("2026-12-24 12:34:56", "%Y-%m-%d %H:%M:%S").unwrap();
+    let mut properties = BTreeMap::new();
+    properties.insert("os_distro".to_string(), "debian".to_string());
+    // Attempt to shadow a core field via custom property
+    properties.insert("status".to_string(), "spoofed".to_string());
+
+    let img = ImageView {
+        id: "img-42".to_string(),
+        name: Some("debian".to_string()),
+        size: Some(2048),
+        status: "active".to_string(),
+        created_at: dt,
+        updated_at: Some(dt),
+        deleted_at: None,
+        deleted: false,
+        disk_format: Some("qcow2".to_string()),
+        container_format: Some("bare".to_string()),
+        checksum: Some("abc".to_string()),
+        owner: Some("proj-1".to_string()),
+        min_disk: 10,
+        min_ram: 512,
+        protected: false,
+        virtual_size: Some(4096),
+        visibility: "private".to_string(),
+        os_hidden: false,
+        os_hash_algo: Some("sha512".to_string()),
+        os_hash_value: Some("def".to_string()),
+        properties,
+        tags: vec!["prod".to_string()],
+        locations: vec![LocationView {
+            id: 1,
+            image_id: "img-42".to_string(),
+            value: "file:///images/img-42".to_string(),
+            created_at: dt,
+            updated_at: None,
+            deleted_at: None,
+            deleted: false,
+            meta_data: Some(r#"{"store":"file"}"#.to_string()),
+            status: "active".to_string(),
+        }],
+    };
+
+    let identity = AuthIdentity {
+        user_id: "u-1".to_string(),
+        project_id: "proj-1".to_string(),
+        project_name: None,
+        user_name: None,
+        roles: vec!["member".to_string()],
+        is_admin: false,
+        system_scope: None,
+    };
+    let ctx = identity_to_policy_ctx(&identity);
+    assert_eq!(ctx.user_id, "u-1");
+    assert_eq!(ctx.project_id, "proj-1");
+
+    let priv_target = image_to_policy_target(&img, Some("proj-2".to_string()));
+    assert_eq!(priv_target.owner.as_deref(), Some("proj-1"));
+    assert_eq!(priv_target.visibility.as_deref(), Some("private"));
+    assert_eq!(priv_target.member.as_deref(), Some("proj-2"));
+    assert!(!priv_target.is_public);
+
+    let mut pub_img = img.clone();
+    pub_img.visibility = "public".to_string();
+    assert!(image_to_policy_target(&pub_img, None).is_public);
+
+    let ot_pub = owner_target(Some("proj-1".to_string()), Some("public".to_string()));
+    assert_eq!(ot_pub.owner.as_deref(), Some("proj-1"));
+    assert!(ot_pub.is_public);
+    let ot_priv = owner_target(Some("proj-1".to_string()), Some("private".to_string()));
+    assert!(!ot_priv.is_public);
+    let ot_none = owner_target(None, None);
+    assert!(!ot_none.is_public);
+
+    let hidden = image_to_json(&img, false, false);
+    assert_eq!(hidden["created_at"], "2026-12-24T12:34:56Z");
+    assert_eq!(hidden["updated_at"], "2026-12-24T12:34:56Z");
+    assert_eq!(hidden["status"], "active", "custom property must not shadow core field");
+    assert_eq!(hidden["os_distro"], "debian");
+    assert!(hidden.get("direct_url").is_none());
+    assert!(hidden.get("locations").is_none());
+
+    let shown = image_to_json(&img, true, true);
+    assert_eq!(shown["direct_url"], "file:///images/img-42");
+    assert_eq!(shown["locations"][0]["url"], "file:///images/img-42");
+    assert_eq!(shown["locations"][0]["metadata"]["store"], "file");
 }
 
 #[tokio::test]

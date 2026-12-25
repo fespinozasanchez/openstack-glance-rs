@@ -3,7 +3,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use glance_store::{
     CinderStore, FileStore, HttpStore, ImageStore, MemoryStore, RbdCliStore, S3Store, StoreError,
-    StoreRegistry, SwiftStore, compute_hashes, sign_s3_v4_headers,
+    StoreRegistry, StreamingHasher, SwiftStore, compute_hashes, sign_s3_v4_headers,
+    validate_image_id,
 };
 
 #[test]
@@ -336,6 +337,34 @@ fn sign_s3_v4_headers_is_deterministic_and_formatted() {
     let sig = auth.rsplit("Signature=").next().unwrap();
     assert_eq!(sig.len(), 64);
     assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+    // Exact RFC 2104 / AWS SigV4 reference signature (short key <= 64 bytes)
+    assert_eq!(
+        sig,
+        "094da2639dfefde801b36999fc38ecf5e78a43addfae51e11bb4a544aa87fc49"
+    );
+
+    // Long secret key (> 64 bytes including "AWS4" prefix) exercises HMAC key hashing branch
+    let long_sk = "s".repeat(70);
+    let h_long = sign_s3_v4_headers(
+        "PUT",
+        "s3.example.invalid",
+        "/glance-bucket/img-1",
+        "",
+        b"payload",
+        "test-access-id",
+        &long_sk,
+        "us-east-1",
+        "20261224T000000Z",
+    );
+    let auth_long = h_long
+        .iter()
+        .find(|(k, _)| k == "Authorization")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_eq!(
+        auth_long.rsplit("Signature=").next().unwrap(),
+        "6be06eff010a25499d7246c262fb7dd5c3d193861198a27d722a473b4f69a42d"
+    );
 }
 
 #[tokio::test]
@@ -432,5 +461,210 @@ async fn file_store_streams_multi_chunk_hashes_and_enforces_max_size() {
     assert!(!dir.join("stream-too-big").exists());
     assert!(!dir.join(".stream-too-big.tmp").exists());
 
+    // Exact boundary: size == max_size must succeed
+    let (tx_exact, rx_exact) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        tx_exact.send(Ok(Bytes::from(vec![7u8; 512]))).await.unwrap();
+        tx_exact.send(Ok(Bytes::from(vec![8u8; 512]))).await.unwrap();
+    });
+    let exact = store
+        .put_stream("stream-exact", rx_exact, Some(1024), 1024, "sha384")
+        .await
+        .expect("exact max_size stream must succeed");
+    assert_eq!(exact.size, 1024);
+    assert_eq!(exact.os_hash_algo, "sha384");
+    assert_eq!(exact.os_hash_value.len(), 96);
+
+    // NotFound errors for delete, get_size, and get_stream on missing URI
+    let missing_uri = store.uri_for("does-not-exist");
+    assert!(matches!(
+        store.delete(&missing_uri).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_size(&missing_uri).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_stream(&missing_uri).await,
+        Err(StoreError::NotFound(_))
+    ));
+
     let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[test]
+fn compute_hashes_sha384_and_validate_image_id_rejects_every_bad_pattern() {
+    let payload = b"hash-vector-check";
+    let (md5_hex, algo, sha384_hex) = compute_hashes(payload, "SHA384");
+    assert_eq!(algo, "sha384");
+    assert_eq!(md5_hex.len(), 32);
+    assert_eq!(sha384_hex.len(), 96);
+
+    let mut sh = StreamingHasher::new("sha384");
+    assert_eq!(sh.size(), 0);
+    sh.update(&payload[..5]);
+    assert_eq!(sh.size(), 5);
+    sh.update(&payload[5..]);
+    assert_eq!(sh.size(), payload.len() as u64);
+    let (sz, s_md5, s_algo, s_hash) = sh.finalize();
+    assert_eq!(sz, payload.len() as u64);
+    assert_eq!(s_md5, md5_hex);
+    assert_eq!(s_algo, "sha384");
+    assert_eq!(s_hash, sha384_hex);
+
+    assert!(validate_image_id("valid-image_id.01").is_ok());
+    for bad in [
+        "",
+        "a/b",
+        "a\\b",
+        "a..b",
+        "a\0b",
+        "-leading-dash",
+        "has space",
+        "has\nnewline",
+        "has\x07bell",
+    ] {
+        assert!(
+            matches!(validate_image_id(bad), Err(StoreError::Invalid(_))),
+            "expected Invalid for image_id {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn memory_store_len_is_empty_and_default_put_stream() {
+    let store = MemoryStore::new("mem-stream");
+    assert!(store.is_empty().await);
+    assert_eq!(store.len().await, 0);
+
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        tx.send(Ok(Bytes::from_static(b"hello "))).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"world"))).await.unwrap();
+    });
+    let obj = store
+        .put_stream("m-1", rx, Some(11), 11, "sha256")
+        .await
+        .expect("default put_stream should accept exact cap");
+    assert_eq!(obj.size, 11);
+    assert!(!store.is_empty().await);
+    assert_eq!(store.len().await, 1);
+
+    let (tx_over, rx_over) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(async move {
+        let _ = tx_over.send(Ok(Bytes::from_static(b"123456"))).await;
+    });
+    assert!(matches!(
+        store.put_stream("m-2", rx_over, Some(10), 5, "sha256").await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.len().await, 1);
+
+    store.delete(&obj.uri).await.unwrap();
+    assert!(store.is_empty().await);
+}
+
+#[test]
+fn s3_parse_uri_and_registry_selection_edge_cases() {
+    // 3-segment s3:// URI without host keeps first segment as bucket
+    assert_eq!(
+        S3Store::parse_uri("s3://bucket-a/prefix/obj-1").unwrap(),
+        ("bucket-a".to_string(), "prefix/obj-1".to_string())
+    );
+    // Reject null byte in S3 key
+    assert!(matches!(
+        S3Store::parse_uri("s3://bucket-a/bad\0key"),
+        Err(StoreError::Invalid(_))
+    ));
+
+    // StoreRegistry::set_default & multi-backend by_uri
+    let mut reg = StoreRegistry::new();
+    reg.register(Arc::new(MemoryStore::new("mem-1")));
+    reg.register(Arc::new(MemoryStore::new("mem-2")));
+    reg.register(Arc::new(FileStore::new("file-1", "/tmp/glance-a")));
+    reg.register(Arc::new(FileStore::new("file-2", "/tmp/glance-b")));
+
+    assert_eq!(reg.default_backend(), Some("mem-1"));
+    assert!(matches!(
+        reg.set_default("does-not-exist"),
+        Err(StoreError::NotFound(_))
+    ));
+    reg.set_default("file-2").unwrap();
+    assert_eq!(reg.default_backend(), Some("file-2"));
+    assert_eq!(reg.by_uri("memory://mem-2/img").unwrap().name(), "mem-2");
+    assert_eq!(reg.by_uri("memory://mem-1/img").unwrap().name(), "mem-1");
+    assert_eq!(reg.by_uri("file:///tmp/glance-b/img").unwrap().name(), "file-2");
+}
+
+#[tokio::test]
+async fn require_endpoint_rejects_whitespace_and_http_store_handles_statuses() {
+    let cinder = CinderStore::new("c", Some("   ".into()), None, false, None, None, None).unwrap();
+    assert!(matches!(
+        cinder.get_size("cinder://vol-1").await,
+        Err(StoreError::Unsupported(_))
+    ));
+    let swift =
+        SwiftStore::new("s", Some("   ".into()), "glance", None, None, None, false, None, None)
+            .unwrap();
+    assert!(matches!(
+        swift.get("swift://glance/obj").await,
+        Err(StoreError::Unsupported(_))
+    ));
+    let s3 =
+        S3Store::new("s3", Some("   ".into()), "glance", None, None, None, None, None, None)
+            .unwrap();
+    assert!(matches!(
+        s3.get("s3://glance/obj").await,
+        Err(StoreError::Unsupported(_))
+    ));
+
+    // Loopback HTTP server for HttpStore get/get_size 200, 404, and 500 handling
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.contains("GET /ok") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            } else if req.contains("HEAD /ok") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n"
+            } else if req.contains("/missing") {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = HttpStore::new("http-local").unwrap();
+    assert_eq!(
+        http.get(&format!("http://{addr}/ok")).await.unwrap(),
+        Bytes::from_static(b"hello")
+    );
+    assert_eq!(
+        http.get_size(&format!("http://{addr}/ok")).await.unwrap(),
+        1234
+    );
+    assert!(matches!(
+        http.get(&format!("http://{addr}/missing")).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        http.get_size(&format!("http://{addr}/missing")).await,
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        http.get(&format!("http://{addr}/err")).await,
+        Err(StoreError::Io(_))
+    ));
+    assert!(matches!(
+        http.get_size(&format!("http://{addr}/err")).await,
+        Err(StoreError::Io(_))
+    ));
+    srv.abort();
 }

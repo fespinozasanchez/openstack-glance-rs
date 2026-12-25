@@ -267,3 +267,61 @@ fn parses_per_backend_sections_for_enabled_backends() {
     assert_eq!(s3_opts.get("s3_store_bucket"), Some("glance-bucket"));
     assert_eq!(s3_opts.get("s3_store_region"), Some("eu-west-1"));
 }
+
+#[test]
+fn parses_host_port_quotes_backends_and_percent_decode_edge_cases() {
+    // Only bind_host (default port 9292), bracketed IPv6, and quote stripping cases
+    let cfg_host_only = GlanceConfig::from_str_ini(
+        r#"
+        [DEFAULT]
+        bind_host = 127.0.0.1
+        worker_id = "double-quoted"
+        hashing_algorithm = 'sha256'
+        "#,
+    )
+    .expect("host-only ini");
+    assert_eq!(cfg_host_only.bind_addr, "127.0.0.1:9292");
+    assert_eq!(cfg_host_only.worker_id, "double-quoted");
+    assert_eq!(cfg_host_only.hashing_algorithm, "sha256");
+
+    let cfg_port_only = GlanceConfig::from_str_ini(
+        r#"
+        [DEFAULT]
+        bind_port = 9595
+        worker_id = "mismatched'
+        "#,
+    )
+    .expect("port-only ini");
+    assert_eq!(cfg_port_only.bind_addr, "0.0.0.0:9595");
+    assert_eq!(cfg_port_only.worker_id, "\"mismatched'");
+
+    let cfg_bracketed = GlanceConfig::from_str_ini(
+        r#"
+        [DEFAULT]
+        bind_host = [::1]
+        bind_port = 9494
+        worker_id = "
+        "#,
+    )
+    .expect("bracketed ipv6 ini");
+    assert_eq!(cfg_bracketed.bind_addr, "[::1]:9494");
+    assert_eq!(cfg_bracketed.worker_id, "\"");
+
+    // Empty backend name or kind must fail
+    assert!(matches!(
+        GlanceConfig::from_str_ini("[DEFAULT]\nenabled_backends = :rbd\n"),
+        Err(ConfigError::Parse(_))
+    ));
+    assert!(matches!(
+        GlanceConfig::from_str_ini("[DEFAULT]\nenabled_backends = fast:\n"),
+        Err(ConfigError::Parse(_))
+    ));
+
+    // Percent decoding: lowercase hex, digits in low nibble, trailing truncated escape
+    let cfg_pct = GlanceConfig::from_str_ini(
+        "[database]\nconnection = mysql+pymysql://db.example.invalid/glance?ssl_ca=%2fetc%2fssl%2fca%30.pem%2\n",
+    )
+    .expect("percent decode ini");
+    assert_eq!(cfg_pct.database_ssl_ca.as_deref(), Some("/etc/ssl/ca0.pem%2"));
+    assert_eq!(cfg_pct.database_url, "mysql://db.example.invalid/glance");
+}

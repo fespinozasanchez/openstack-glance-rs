@@ -45,21 +45,135 @@ fn image_visibility_parsing_and_validation() {
         ImageVisibility::from_str("private").unwrap(),
         ImageVisibility::Private
     );
+    assert_eq!(ImageVisibility::Private.as_str(), "private");
     assert_eq!(
         ImageVisibility::from_str("PUBLIC").unwrap(),
         ImageVisibility::Public
     );
+    assert_eq!(ImageVisibility::Public.as_str(), "public");
     assert_eq!(
         ImageVisibility::from_str("shared").unwrap(),
         ImageVisibility::Shared
     );
+    assert_eq!(ImageVisibility::Shared.as_str(), "shared");
     assert_eq!(
         ImageVisibility::from_str("community").unwrap(),
         ImageVisibility::Community
     );
+    assert_eq!(ImageVisibility::Community.as_str(), "community");
     assert!(matches!(
         ImageVisibility::from_str("invalid"),
         Err(DbError::Invalid(_))
+    ));
+}
+
+#[test]
+fn classify_mysql_error_maps_all_driver_codes_and_sqlstate() {
+    use glance_db::error::classify_mysql_error;
+
+    assert!(matches!(
+        classify_mysql_error(1062, "23000", "dup".to_string()),
+        DbError::Conflict(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1451, "23000", "fk parent".to_string()),
+        DbError::Conflict(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1452, "23000", "fk child".to_string()),
+        DbError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1452, "HY000", "fk child".to_string()),
+        DbError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1048, "23000", "null col".to_string()),
+        DbError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1048, "HY000", "null col".to_string()),
+        DbError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(3819, "23000", "constraint".to_string()),
+        DbError::Invalid(_)
+    ));
+    assert!(matches!(
+        classify_mysql_error(1205, "HY000", "timeout".to_string()),
+        DbError::Internal(_)
+    ));
+}
+
+#[derive(Debug)]
+struct FakeDbError {
+    code: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for FakeDbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FakeDbError {}
+
+impl sqlx::error::DatabaseError for FakeDbError {
+    fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        self.code.as_deref().map(std::borrow::Cow::Borrowed)
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+}
+
+#[test]
+fn from_sqlx_error_handles_database_fallback_codes() {
+    let dup_code = DbError::from(sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("1062".to_string()),
+        message: "generic error".to_string(),
+    })));
+    assert!(matches!(dup_code, DbError::Conflict(_)));
+
+    let dup_msg = DbError::from(sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("HY000".to_string()),
+        message: "Duplicate entry 'img-1'".to_string(),
+    })));
+    assert!(matches!(dup_msg, DbError::Conflict(_)));
+
+    let sqlstate_23000 = DbError::from(sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("23000".to_string()),
+        message: "check failed".to_string(),
+    })));
+    assert!(matches!(sqlstate_23000, DbError::Invalid(_)));
+
+    let other = DbError::from(sqlx::Error::Database(Box::new(FakeDbError {
+        code: Some("HY000".to_string()),
+        message: "boom".to_string(),
+    })));
+    assert!(matches!(other, DbError::Internal(_)));
+
+    assert!(matches!(
+        DbError::from(sqlx::Error::RowNotFound),
+        DbError::NotFound(_)
     ));
 }
 
