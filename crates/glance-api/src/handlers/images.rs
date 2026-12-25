@@ -4,19 +4,21 @@ use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use glance_db::images::{
     create_image as db_create_image, delete_image as db_delete_image, get_image as db_get_image,
     list_images as db_list_images, set_image_data_meta, set_image_status, transition_image_status,
     update_image as db_update_image,
 };
-use glance_db::locations::{add_location, delete_location_by_store, list_locations};
+use glance_db::locations::{
+    add_location, delete_location_by_store, list_locations, location_matches_store,
+};
 use glance_db::tasks::list_tasks_by_image;
 use glance_db::{ImageFilters, ImageView, NewImage, NewLocation, UpdateImage};
 use glance_notify::GlanceEvent;
-use glance_store::HttpStore;
-use glance_store::ImageStore;
+use glance_store::StoreError;
+use glance_store::{HttpStore, ImageStore};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -24,6 +26,38 @@ use uuid::Uuid;
 use crate::auth::{authenticate, authorize, image_to_policy_target, owner_target};
 use crate::error::ApiError;
 use crate::state::AppState;
+
+const OPENSTACK_IMAGE_IMPORT_METHODS: HeaderName =
+    HeaderName::from_static("openstack-image-import-methods");
+const OPENSTACK_IMAGE_STORE_IDS: HeaderName =
+    HeaderName::from_static("openstack-image-store-ids");
+const ACCEPT_PATCH_HEADER: HeaderName = HeaderName::from_static("accept-patch");
+const PATCH_MEDIA_TYPES: &[&str] = &[
+    "application/openstack-images-v2.0-json-patch",
+    "application/openstack-images-v2.1-json-patch",
+];
+
+fn validate_patch_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let media_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+
+    if let Some(mt) = media_type
+        && PATCH_MEDIA_TYPES.contains(&mt.as_str())
+    {
+        return Ok(());
+    }
+
+    let allowed = PATCH_MEDIA_TYPES.join(", ");
+    let mut err = ApiError::unsupported_media_type(format!(
+        "Image PATCH expects Content-Type one of: {allowed}"
+    ));
+    if let Ok(val) = HeaderValue::from_str(&allowed) {
+        err = err.with_header(ACCEPT_PATCH_HEADER, val);
+    }
+    Err(err)
+}
 
 /// Reserved top-level Glance image fields that are not custom properties.
 const CORE_IMAGE_FIELDS: &[&str] = &[
@@ -112,6 +146,22 @@ pub fn image_to_json(img: &ImageView, show_direct_url: bool, show_locations: boo
         obj.insert("locations".to_string(), Value::Array(locs));
     }
 
+    // Populate comma-separated `stores` property when locations carry store metadata.
+    let mut stores_list: Vec<String> = Vec::new();
+    for loc in &img.locations {
+        if let Some(meta_str) = loc.meta_data.as_deref()
+            && let Ok(meta) = serde_json::from_str::<Value>(meta_str)
+            && let Some(store_name) = meta.get("store").and_then(Value::as_str)
+            && !store_name.is_empty()
+            && !stores_list.iter().any(|s| s == store_name)
+        {
+            stores_list.push(store_name.to_string());
+        }
+    }
+    if !stores_list.is_empty() {
+        obj.insert("stores".to_string(), json!(stores_list.join(",")));
+    }
+
     // Flatten custom properties directly into the top-level JSON object.
     for (k, v) in &img.properties {
         if !obj.contains_key(k) {
@@ -146,7 +196,16 @@ pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
                     ApiError::bad_request(format!("JSON patch '{op}' missing 'value'"))
                 })?;
                 match field {
-                    "name" => patch.name = value.as_str().map(ToOwned::to_owned),
+                    "name" => {
+                        patch.name = if value.is_null() {
+                            Some(None)
+                        } else {
+                            let s = value
+                                .as_str()
+                                .ok_or_else(|| ApiError::bad_request("name must be a string or null"))?;
+                            Some(Some(s.to_string()))
+                        };
+                    }
                     "visibility" => {
                         let vis = value
                             .as_str()
@@ -177,9 +236,25 @@ pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
                             .ok_or_else(|| ApiError::bad_request("min_ram must be an integer"))?;
                         patch.min_ram = Some(n as i32);
                     }
-                    "disk_format" => patch.disk_format = value.as_str().map(ToOwned::to_owned),
+                    "disk_format" => {
+                        patch.disk_format = if value.is_null() {
+                            Some(None)
+                        } else {
+                            let s = value.as_str().ok_or_else(|| {
+                                ApiError::bad_request("disk_format must be a string or null")
+                            })?;
+                            Some(Some(s.to_string()))
+                        };
+                    }
                     "container_format" => {
-                        patch.container_format = value.as_str().map(ToOwned::to_owned)
+                        patch.container_format = if value.is_null() {
+                            Some(None)
+                        } else {
+                            let s = value.as_str().ok_or_else(|| {
+                                ApiError::bad_request("container_format must be a string or null")
+                            })?;
+                            Some(Some(s.to_string()))
+                        };
                     }
                     "owner" => patch.owner = value.as_str().map(ToOwned::to_owned),
                     "virtual_size" => patch.virtual_size = value.as_i64(),
@@ -204,9 +279,9 @@ pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
             "remove" => {
                 if CORE_IMAGE_FIELDS.contains(&field) {
                     match field {
-                        "name" => patch.name = None,
-                        "disk_format" => patch.disk_format = None,
-                        "container_format" => patch.container_format = None,
+                        "name" => patch.name = Some(None),
+                        "disk_format" => patch.disk_format = Some(None),
+                        "container_format" => patch.container_format = Some(None),
                         _ => {
                             return Err(ApiError::bad_request(format!(
                                 "Core field '{field}' cannot be removed"
@@ -285,12 +360,13 @@ pub async fn list_images(
                     )));
                 }
                 filters.member_status = Some(v.clone());
-                if !identity.is_admin {
-                    filters.member_id = Some(identity.project_id.clone());
-                }
             }
             _ => {}
         }
+    }
+
+    if !identity.is_admin {
+        filters.visible_to_project = Some(identity.project_id.clone());
     }
 
     if let Some(first_tag) = tag_filters.first() {
@@ -304,13 +380,6 @@ pub async fn list_images(
 
     // Apply in-memory secondary filters for fields not in ImageFilters.
     rows.retain(|img| {
-        if !identity.is_admin {
-            let is_owner = img.owner.as_deref() == Some(identity.project_id.as_str());
-            let is_public_or_comm = img.visibility == "public" || img.visibility == "community";
-            if !is_owner && !is_public_or_comm && filters.member_id.is_none() {
-                return false;
-            }
-        }
         if let Some(min) = size_min
             && img.size.unwrap_or(0) < min
         {
@@ -482,11 +551,28 @@ pub async fn create_image(
         .await;
 
     let location = format!("/v2/images/{}", created.id);
-    Ok((
-        StatusCode::CREATED,
-        [(header::LOCATION, location)],
-        Json(json_body),
-    ))
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(loc_val) = HeaderValue::from_str(&location) {
+        resp_headers.insert(header::LOCATION, loc_val);
+    }
+    if state.config.enable_image_import
+        && !state.config.enabled_import_methods.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&state.config.enabled_import_methods.join(","))
+    {
+        resp_headers.insert(OPENSTACK_IMAGE_IMPORT_METHODS, val);
+    }
+    let store_ids: Vec<String> = state
+        .stores
+        .list_stores()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if !store_ids.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&store_ids.join(","))
+    {
+        resp_headers.insert(OPENSTACK_IMAGE_STORE_IDS, val);
+    }
+    Ok((StatusCode::CREATED, resp_headers, Json(json_body)))
 }
 
 /// `GET /v2/images/{id}` — retrieve a single image with flat properties and `ETag`.
@@ -518,6 +604,7 @@ pub async fn patch_image(
     raw_body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
+    validate_patch_content_type(&headers)?;
     let db = state.require_db()?;
     let existing = db_get_image(db.pool(), &image_id).await?;
     let target = image_to_policy_target(&existing, None);
@@ -691,6 +778,8 @@ pub struct ImportRequest {
     method: ImportMethod,
     #[serde(default)]
     stores: Vec<String>,
+    #[serde(default)]
+    all_stores: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,16 +798,146 @@ pub async fn import_image(
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
+
+    if !state.config.enable_image_import {
+        return Err(ApiError::bad_request("Image import is disabled"));
+    }
+
+    if !state
+        .config
+        .enabled_import_methods
+        .iter()
+        .any(|m| m == &req.method.name)
+    {
+        return Err(ApiError::bad_request(format!(
+            "Import method '{}' is not enabled",
+            req.method.name
+        )));
+    }
+
+    if req.method.name == "copy-image" {
+        authorize(
+            &state,
+            &identity,
+            "copy_image",
+            &image_to_policy_target(&img, None),
+        )?;
+        if img.status != "active" {
+            return Err(ApiError::conflict(format!(
+                "Image '{image_id}' cannot be copied via 'copy-image' in status '{}'",
+                img.status
+            )));
+        }
+        let Some(src_loc) = img.locations.first() else {
+            return Err(ApiError::conflict(format!(
+                "Image '{image_id}' has no source location to copy"
+            )));
+        };
+        let src_store = state.stores.by_uri(&src_loc.value)?;
+        let requested_stores: Vec<String> = if req.all_stores {
+            state
+                .stores
+                .list_stores()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        } else if !req.stores.is_empty() {
+            req.stores.clone()
+        } else {
+            let Some(def) = state.stores.default_backend() else {
+                return Err(ApiError::bad_request("No target store configured"));
+            };
+            vec![def.to_string()]
+        };
+
+        let mut target_names = Vec::new();
+        for store_name in requested_stores {
+            let already_present = img
+                .locations
+                .iter()
+                .any(|l| location_matches_store(l.meta_data.as_deref(), &store_name));
+            if already_present {
+                if req.all_stores {
+                    continue;
+                }
+                return Err(ApiError::conflict(format!(
+                    "Image '{image_id}' is already present in store '{store_name}'"
+                )));
+            }
+            // Validate store exists before mutating status
+            let _ = state.stores.get(&store_name)?;
+            target_names.push(store_name);
+        }
+        if target_names.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "Image '{image_id}' is already available in all target stores"
+            )));
+        }
+
+        if !transition_image_status(db.pool(), &image_id, "active", "importing").await? {
+            return Err(ApiError::conflict(format!(
+                "Image '{image_id}' is no longer in 'active' status"
+            )));
+        }
+
+        for store_name in target_names {
+            let dst_store = match state.stores.get(&store_name) {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = set_image_status(db.pool(), &image_id, "active").await;
+                    return Err(err.into());
+                }
+            };
+            let (rx, size_hint) = match src_store.get_stream(&src_loc.value).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let _ = set_image_status(db.pool(), &image_id, "active").await;
+                    return Err(err.into());
+                }
+            };
+            let stored = match dst_store
+                .put_stream(
+                    &image_id,
+                    rx,
+                    size_hint,
+                    state.config.image_size_cap,
+                    &state.config.hashing_algorithm,
+                )
+                .await
+            {
+                Ok(obj) => obj,
+                Err(err) => {
+                    let _ = set_image_status(db.pool(), &image_id, "active").await;
+                    return Err(err.into());
+                }
+            };
+            let meta = json!({ "store": dst_store.name() }).to_string();
+            if let Err(err) = add_location(
+                db.pool(),
+                &NewLocation {
+                    image_id: image_id.clone(),
+                    value: stored.uri.clone(),
+                    meta_data: Some(meta),
+                    status: "active".to_string(),
+                },
+            )
+            .await
+            {
+                let _ = dst_store.delete(&stored.uri).await;
+                let _ = set_image_status(db.pool(), &image_id, "active").await;
+                return Err(err.into());
+            }
+        }
+        set_image_status(db.pool(), &image_id, "active").await?;
+        return Ok(StatusCode::ACCEPTED);
+    }
+
     authorize(
         &state,
         &identity,
         "upload_image",
         &image_to_policy_target(&img, None),
     )?;
-
-    if !state.config.enable_image_import {
-        return Err(ApiError::bad_request("Image import is disabled"));
-    }
 
     let expected_from = match req.method.name.as_str() {
         "glance-direct" => "uploading",
@@ -902,10 +1121,21 @@ pub async fn delete_image_from_store(
 
     let store = state.stores.get(&store_id)?;
     for loc in &img.locations {
-        if let Some(meta) = &loc.meta_data
-            && meta.contains(&store_id)
-        {
-            let _ = store.delete(&loc.value).await;
+        if location_matches_store(loc.meta_data.as_deref(), &store_id) {
+            match store.delete(&loc.value).await {
+                Ok(()) => {}
+                Err(StoreError::NotFound(_)) => {
+                    tracing::warn!(
+                        image_id = %image_id,
+                        store_id = %store_id,
+                        uri = %loc.value,
+                        "image object already missing from store during delete"
+                    );
+                }
+                Err(err) => {
+                    return Err(err.into());
+                }
+            }
         }
     }
     delete_location_by_store(db.pool(), &image_id, &store_id).await?;

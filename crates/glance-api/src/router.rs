@@ -4,15 +4,27 @@ use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
+use uuid::Uuid;
 
 use crate::handlers::{cache, discovery, image_data, images, metadefs, schemas, tags_members, tasks};
 use crate::state::AppState;
+
+const X_OPENSTACK_REQUEST_ID: HeaderName = HeaderName::from_static("x-openstack-request-id");
+
+async fn attach_request_id(req: Request, next: Next) -> Response {
+    let req_id = format!("req-{}", Uuid::new_v4());
+    let mut resp = next.run(req).await;
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut().insert(X_OPENSTACK_REQUEST_ID, val);
+    }
+    resp
+}
 
 async fn count_requests(State(state): State<AppState>, req: Request, next: Next) -> Response {
     state.request_counter.fetch_add(1, Ordering::Relaxed);
@@ -40,8 +52,19 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
+            axum::http::header::RANGE,
             axum::http::HeaderName::from_static("x-auth-token"),
             axum::http::HeaderName::from_static("x-image-meta-store"),
+            X_OPENSTACK_REQUEST_ID,
+        ])
+        .expose_headers([
+            X_OPENSTACK_REQUEST_ID,
+            axum::http::header::ETAG,
+            axum::http::header::LOCATION,
+            axum::http::header::CONTENT_RANGE,
+            axum::http::header::ACCEPT_RANGES,
+            axum::http::HeaderName::from_static("openstack-image-import-methods"),
+            axum::http::HeaderName::from_static("openstack-image-store-ids"),
         ])
 }
 
@@ -211,7 +234,9 @@ pub fn build_app(state: AppState) -> Router {
         // Metadefs: properties
         .route(
             "/v2/metadefs/namespaces/{namespace}/properties",
-            get(metadefs::list_properties_handler).post(metadefs::create_property_handler),
+            get(metadefs::list_properties_handler)
+                .post(metadefs::create_property_handler)
+                .delete(metadefs::delete_all_properties_handler),
         )
         .route(
             "/v2/metadefs/namespaces/{namespace}/properties/{property_name}",
@@ -222,7 +247,9 @@ pub fn build_app(state: AppState) -> Router {
         // Metadefs: objects
         .route(
             "/v2/metadefs/namespaces/{namespace}/objects",
-            get(metadefs::list_objects_handler).post(metadefs::create_object_handler),
+            get(metadefs::list_objects_handler)
+                .post(metadefs::create_object_handler)
+                .delete(metadefs::delete_all_objects_handler),
         )
         .route(
             "/v2/metadefs/namespaces/{namespace}/objects/{object_name}",
@@ -245,6 +272,7 @@ pub fn build_app(state: AppState) -> Router {
                 .delete(metadefs::delete_tag_handler),
         )
         .layer(middleware::from_fn_with_state(state.clone(), count_requests))
+        .layer(middleware::from_fn(attach_request_id))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

@@ -58,18 +58,51 @@ async fn get_json(app: &axum::Router, uri: &str, token: Option<&str>) -> (Status
 }
 
 #[tokio::test]
-async fn discovery_lists_v2_17_current_through_v2_0() {
+async fn discovery_lists_v2_18_current_through_v2_0_and_derives_base_url() {
     let app = test_app(GlanceConfig::default());
-    let (root_status, root_json) = get_json(&app, "/", None).await;
-    assert_eq!(root_status, StatusCode::MULTIPLE_CHOICES);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "images.example.org")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::MULTIPLE_CHOICES);
+    let req_id = resp
+        .headers()
+        .get("x-openstack-request-id")
+        .and_then(|v| v.to_str().ok())
+        .expect("every response must carry X-Openstack-Request-Id");
+    assert!(req_id.starts_with("req-"), "unexpected request id: {req_id}");
+
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let root_json: Value = serde_json::from_slice(&bytes).unwrap();
     let versions = root_json["versions"].as_array().unwrap();
-    assert_eq!(versions.first().unwrap()["id"], "v2.17");
+    assert_eq!(versions.first().unwrap()["id"], "v2.18");
     assert_eq!(versions.first().unwrap()["status"], "CURRENT");
+    assert_eq!(
+        versions.first().unwrap()["links"][0]["href"],
+        "https://images.example.org/v2/"
+    );
     assert_eq!(versions.last().unwrap()["id"], "v2.0");
 
-    let (ver_status, ver_json) = get_json(&app, "/versions", None).await;
-    assert_eq!(ver_status, StatusCode::OK);
-    assert_eq!(ver_json["versions"].as_array().unwrap().len(), 18);
+    // Fallback to Host header when X-Forwarded-Host is absent
+    let req_host = Request::builder()
+        .method(Method::GET)
+        .uri("/versions")
+        .header(header::HOST, "glance.internal:9292")
+        .body(Body::empty())
+        .unwrap();
+    let resp_host = app.oneshot(req_host).await.unwrap();
+    assert_eq!(resp_host.status(), StatusCode::OK);
+    let bytes_host = to_bytes(resp_host.into_body(), usize::MAX).await.unwrap();
+    let ver_json: Value = serde_json::from_slice(&bytes_host).unwrap();
+    assert_eq!(ver_json["versions"].as_array().unwrap().len(), 19);
+    assert_eq!(
+        ver_json["versions"][0]["links"][0]["href"],
+        "http://glance.internal:9292/v2/"
+    );
 }
 
 #[tokio::test]
@@ -104,8 +137,22 @@ async fn all_16_schema_endpoints_return_200_json() {
 async fn info_endpoints_return_expected_structures() {
     let app = test_app(GlanceConfig::default());
 
-    let (s1, b1) = get_json(&app, "/v2/info/import", Some("admin-token")).await;
-    assert_eq!(s1, StatusCode::OK);
+    let req1 = Request::builder()
+        .method(Method::GET)
+        .uri("/v2/info/import")
+        .header("X-Auth-Token", "admin-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let import_hdr = resp1
+        .headers()
+        .get("openstack-image-import-methods")
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /v2/info/import must return OpenStack-Image-Import-Methods header");
+    assert!(import_hdr.contains("glance-direct"));
+    assert!(import_hdr.contains("web-download"));
+    let b1: Value = serde_json::from_slice(&to_bytes(resp1.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(b1["import-methods"]["value"].is_array());
 
     let (s2, b2) = get_json(&app, "/v2/info/stores", Some("admin-token")).await;
@@ -149,7 +196,7 @@ fn json_patch_helper_supports_add_replace_remove_and_blocks_readonly() {
         json!({ "op": "remove", "path": "/old_prop" }),
     ];
     let patch = apply_json_patch(&ops).expect("valid patch should succeed");
-    assert_eq!(patch.name.as_deref(), Some("ubuntu-24"));
+    assert_eq!(patch.name, Some(Some("ubuntu-24".to_string())));
     assert_eq!(patch.min_disk, Some(20));
     assert_eq!(
         patch.set_properties.get("hw_disk_bus").map(String::as_str),
@@ -175,13 +222,15 @@ fn json_patch_helper_supports_add_replace_remove_and_blocks_readonly() {
         StatusCode::BAD_REQUEST
     );
 
-    // Allow removing nullable core fields, reject removing non-nullable core fields
-    for field in ["/name", "/disk_format", "/container_format"] {
-        assert!(
-            apply_json_patch(&[json!({ "op": "remove", "path": field })]).is_ok(),
-            "removing {field} should be allowed"
-        );
-    }
+    // Allow removing nullable core fields (explicit Some(None) clears SQL column)
+    let rem_name = apply_json_patch(&[json!({ "op": "remove", "path": "/name" })]).unwrap();
+    assert_eq!(rem_name.name, Some(None));
+    let rem_df = apply_json_patch(&[json!({ "op": "remove", "path": "/disk_format" })]).unwrap();
+    assert_eq!(rem_df.disk_format, Some(None));
+    let rem_cf = apply_json_patch(&[json!({ "op": "remove", "path": "/container_format" })]).unwrap();
+    assert_eq!(rem_cf.container_format, Some(None));
+    let null_name = apply_json_patch(&[json!({ "op": "replace", "path": "/name", "value": null })]).unwrap();
+    assert_eq!(null_name.name, Some(None));
     assert_eq!(
         apply_json_patch(&[json!({ "op": "remove", "path": "/visibility" })])
             .expect_err("removing /visibility must fail")
@@ -276,6 +325,7 @@ fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
     assert_eq!(hidden["updated_at"], "2026-12-24T12:34:56Z");
     assert_eq!(hidden["status"], "active", "custom property must not shadow core field");
     assert_eq!(hidden["os_distro"], "debian");
+    assert_eq!(hidden["stores"], "file");
     assert!(hidden.get("direct_url").is_none());
     assert!(hidden.get("locations").is_none());
 
@@ -283,6 +333,7 @@ fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
     assert_eq!(shown["direct_url"], "file:///images/img-42");
     assert_eq!(shown["locations"][0]["url"], "file:///images/img-42");
     assert_eq!(shown["locations"][0]["metadata"]["store"], "file");
+    assert_eq!(shown["stores"], "file");
 }
 
 #[tokio::test]
@@ -308,4 +359,91 @@ async fn upload_and_stage_routes_allow_bodies_over_2mib() {
             "{uri} rejected a 3 MiB upload with 413 Payload Too Large"
         );
     }
+}
+
+#[tokio::test]
+async fn patch_enforces_openstack_json_patch_content_type() {
+    let app = test_app(GlanceConfig::default());
+
+    for bad_ct in ["application/json", "text/plain"] {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/v2/images/img-1")
+            .header("X-Auth-Token", "admin-token")
+            .header(header::CONTENT_TYPE, bad_ct)
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected 415 for Content-Type: {bad_ct}"
+        );
+        assert!(resp.headers().get("accept-patch").is_some());
+        assert!(
+            resp.headers()
+                .get("x-openstack-request-id")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.starts_with("req-"))
+        );
+    }
+
+    for ok_ct in [
+        "application/openstack-images-v2.1-json-patch",
+        "application/openstack-images-v2.0-json-patch; charset=utf-8",
+    ] {
+        let req = Request::builder()
+            .method(Method::PATCH)
+            .uri("/v2/images/img-1")
+            .header("X-Auth-Token", "admin-token")
+            .header(header::CONTENT_TYPE, ok_ct)
+            .body(Body::from("[]"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected {ok_ct} to pass media-type validation"
+        );
+    }
+}
+
+#[test]
+fn parse_byte_range_covers_valid_and_invalid_ranges() {
+    use glance_api::handlers::image_data::{ByteRangeError, parse_byte_range};
+    use axum::http::HeaderMap;
+
+    let make = |val: &str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, val.parse().unwrap());
+        h
+    };
+
+    assert_eq!(parse_byte_range(&HeaderMap::new(), 100), Ok(None));
+    assert_eq!(parse_byte_range(&make("items=0-5"), 100), Ok(None));
+    assert_eq!(parse_byte_range(&make("bytes=0-4"), 10), Ok(Some((0, 4))));
+    assert_eq!(parse_byte_range(&make("bytes=5-"), 10), Ok(Some((5, 9))));
+    assert_eq!(parse_byte_range(&make("bytes=-3"), 10), Ok(Some((7, 9))));
+    assert_eq!(parse_byte_range(&make("bytes=-50"), 10), Ok(Some((0, 9))));
+    assert_eq!(parse_byte_range(&make("bytes=5-999"), 10), Ok(Some((5, 9))));
+    assert_eq!(
+        parse_byte_range(&make("bytes=10-12"), 10),
+        Err(ByteRangeError::NotSatisfiable)
+    );
+    assert_eq!(
+        parse_byte_range(&make("bytes=5-2"), 10),
+        Err(ByteRangeError::NotSatisfiable)
+    );
+    assert_eq!(
+        parse_byte_range(&make("bytes=-0"), 10),
+        Err(ByteRangeError::NotSatisfiable)
+    );
+    assert_eq!(
+        parse_byte_range(&make("bytes=0-1,3-4"), 10),
+        Err(ByteRangeError::NotSatisfiable)
+    );
+    assert_eq!(
+        parse_byte_range(&make("bytes=0-0"), 0),
+        Err(ByteRangeError::NotSatisfiable)
+    );
 }

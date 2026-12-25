@@ -9,11 +9,11 @@ use axum::response::IntoResponse;
 use glance_db::metadefs::{
     count_resource_type_associations, create_metadef_tag, create_namespace,
     create_namespace_resource_type, create_object, create_property, create_resource_type,
-    delete_metadef_tag, delete_namespace, delete_namespace_resource_type, delete_object,
-    delete_property, delete_resource_type, get_namespace, get_resource_type,
-    list_all_namespace_resource_types, list_metadef_tags, list_namespace_resource_types,
-    list_namespaces, list_objects, list_properties, list_resource_types, update_namespace,
-    update_object, update_property,
+    delete_all_objects, delete_all_properties, delete_metadef_tag, delete_namespace,
+    delete_namespace_resource_type, delete_object, delete_property, delete_resource_type,
+    get_namespace, get_resource_type, list_all_namespace_resource_types, list_metadef_tags,
+    list_namespace_resource_types, list_namespaces, list_objects, list_properties,
+    list_resource_types, update_namespace, update_object, update_property,
 };
 use glance_db::{
     MetadefNamespaceResourceTypeView, MetadefNamespaceView, MetadefObjectView,
@@ -28,6 +28,12 @@ use serde_json::{Map, Value, json};
 use crate::auth::{authenticate, authorize};
 use crate::error::ApiError;
 use crate::state::AppState;
+
+fn can_view_namespace(identity: &glance_auth::AuthIdentity, ns: &MetadefNamespaceView) -> bool {
+    identity.is_admin
+        || ns.visibility.as_deref().unwrap_or("private") == "public"
+        || ns.owner == identity.project_id
+}
 
 fn fmt_dt(dt: chrono::NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
@@ -225,6 +231,7 @@ pub async fn list_namespaces_handler(
     )?;
     let db = state.require_db()?;
     let mut namespaces = list_namespaces(db.pool()).await?;
+    namespaces.retain(|ns| can_view_namespace(&identity, ns));
     let all_rts = list_resource_types(db.pool()).await?;
     let rt_names: HashMap<i32, String> = all_rts.into_iter().map(|r| (r.id, r.name)).collect();
     let all_assocs = list_all_namespace_resource_types(db.pool()).await?;
@@ -392,6 +399,11 @@ pub async fn get_namespace_handler(
     )?;
     let db = state.require_db()?;
     let ns = get_namespace(db.pool(), &namespace).await?;
+    if !can_view_namespace(&identity, &ns) {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to access metadef namespace '{namespace}'"
+        )));
+    }
     let all_rts = list_resource_types(db.pool()).await?;
     let assocs = list_namespace_resource_types(db.pool(), ns.id).await?;
     let assoc_json: Vec<Value> = assocs
@@ -514,6 +526,11 @@ pub async fn list_ns_resource_types_handler(
     )?;
     let db = state.require_db()?;
     let ns = get_namespace(db.pool(), &namespace).await?;
+    if !can_view_namespace(&identity, &ns) {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to access metadef namespace '{namespace}'"
+        )));
+    }
     let all_rts = list_resource_types(db.pool()).await?;
     let assocs = list_namespace_resource_types(db.pool(), ns.id).await?;
     let items: Vec<Value> = assocs
@@ -562,6 +579,11 @@ pub async fn create_ns_resource_type_handler(
     )?;
     let db = state.require_db()?;
     let ns = get_namespace(db.pool(), &namespace).await?;
+    if !can_view_namespace(&identity, &ns) {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to access metadef namespace '{namespace}'"
+        )));
+    }
     let all_rts = list_resource_types(db.pool()).await?;
     let rt = all_rts
         .into_iter()
@@ -604,6 +626,11 @@ pub async fn delete_ns_resource_type_handler(
     )?;
     let db = state.require_db()?;
     let ns = get_namespace(db.pool(), &namespace).await?;
+    if !can_view_namespace(&identity, &ns) {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to access metadef namespace '{namespace}'"
+        )));
+    }
     let all_rts = list_resource_types(db.pool()).await?;
     let rt = all_rts
         .into_iter()
@@ -714,6 +741,25 @@ pub async fn update_property_handler(
     let ns = get_namespace(db.pool(), &namespace).await?;
     let prop = update_property(db.pool(), ns.id, &property_name, &body.to_string()).await?;
     Ok((StatusCode::OK, Json(prop_to_json(&prop))))
+}
+
+/// `DELETE /v2/metadefs/namespaces/{namespace}/properties`
+pub async fn delete_all_properties_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    authorize(
+        &state,
+        &identity,
+        "remove_metadef_property",
+        &PolicyTarget::default(),
+    )?;
+    let db = state.require_db()?;
+    let ns = get_namespace(db.pool(), &namespace).await?;
+    delete_all_properties(db.pool(), ns.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v2/metadefs/namespaces/{namespace}/properties/{property_name}`
@@ -858,6 +904,25 @@ pub async fn update_object_handler(
     )
     .await?;
     Ok((StatusCode::OK, Json(obj_to_json(&obj))))
+}
+
+/// `DELETE /v2/metadefs/namespaces/{namespace}/objects`
+pub async fn delete_all_objects_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let identity = authenticate(&state, &headers).await?;
+    authorize(
+        &state,
+        &identity,
+        "remove_metadef_object",
+        &PolicyTarget::default(),
+    )?;
+    let db = state.require_db()?;
+    let ns = get_namespace(db.pool(), &namespace).await?;
+    delete_all_objects(db.pool(), ns.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /v2/metadefs/namespaces/{namespace}/objects/{object_name}`

@@ -88,7 +88,80 @@ fn spawn_request_body_pump(
     })
 }
 
-/// `GET /v2/images/{id}/file` — stream image bytes with O(1) memory or `204` if empty.
+/// Parsed single byte range from an HTTP `Range` header (`bytes=...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRangeError {
+    /// Header is malformed or cannot be satisfied against `total_len`.
+    NotSatisfiable,
+}
+
+/// Parse an HTTP `Range: bytes=...` header against a known total byte length.
+///
+/// Returns `Ok(None)` if no `Range` header is present or the range unit is not `bytes`
+/// (RFC 9110 says unknown range units MUST be ignored).
+pub fn parse_byte_range(
+    headers: &HeaderMap,
+    total_len: u64,
+) -> Result<Option<(u64, u64)>, ByteRangeError> {
+    let Some(raw_val) = headers.get(header::RANGE) else {
+        return Ok(None);
+    };
+    let raw = raw_val
+        .to_str()
+        .map_err(|_| ByteRangeError::NotSatisfiable)?
+        .trim();
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    // Only single byte range is supported; reject multi-range cleanly as 416.
+    if spec.contains(',') {
+        return Err(ByteRangeError::NotSatisfiable);
+    }
+    let (start_str, end_str) = spec
+        .trim()
+        .split_once('-')
+        .ok_or(ByteRangeError::NotSatisfiable)?;
+    if total_len == 0 {
+        return Err(ByteRangeError::NotSatisfiable);
+    }
+
+    if start_str.is_empty() {
+        // Suffix byte-range-spec: bytes=-N
+        let suffix: u64 = end_str
+            .trim()
+            .parse()
+            .map_err(|_| ByteRangeError::NotSatisfiable)?;
+        if suffix == 0 {
+            return Err(ByteRangeError::NotSatisfiable);
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Ok(Some((start, total_len - 1)));
+    }
+
+    let start: u64 = start_str
+        .trim()
+        .parse()
+        .map_err(|_| ByteRangeError::NotSatisfiable)?;
+    if start >= total_len {
+        return Err(ByteRangeError::NotSatisfiable);
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end: u64 = end_str
+            .trim()
+            .parse()
+            .map_err(|_| ByteRangeError::NotSatisfiable)?;
+        if parsed_end < start {
+            return Err(ByteRangeError::NotSatisfiable);
+        }
+        parsed_end.min(total_len - 1)
+    };
+    Ok(Some((start, end)))
+}
+
+/// `GET /v2/images/{id}/file` — stream image bytes with O(1) memory, HTTP `Range` support, or `204` if empty.
 pub async fn download_image(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -115,23 +188,73 @@ pub async fn download_image(
     };
 
     let store = state.stores.by_uri(&loc.value)?;
-    let (rx, size_hint) = store.get_stream(&loc.value).await?;
+    let has_range = headers.contains_key(header::RANGE);
+
+    let known_total = if has_range {
+        match img.size.and_then(|s| u64::try_from(s).ok()) {
+            Some(sz) => Some(sz),
+            None => store.get_size(&loc.value).await.ok(),
+        }
+    } else {
+        img.size.and_then(|s| u64::try_from(s).ok())
+    };
+
+    let range_spec = if has_range {
+        if let Some(total) = known_total {
+            match parse_byte_range(&headers, total) {
+                Ok(r) => r.map(|(s, e)| (s, e, total)),
+                Err(ByteRangeError::NotSatisfiable) => {
+                    let mut err = ApiError::range_not_satisfiable(
+                        "Requested range not satisfiable for image data",
+                    );
+                    if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                        err = err.with_header(header::CONTENT_RANGE, cr);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    let content_len = size_hint.or_else(|| img.size.and_then(|s| u64::try_from(s).ok()));
-    if let Some(len) = content_len
-        && let Ok(len_val) = HeaderValue::from_str(&len.to_string())
-    {
-        resp_headers.insert(header::CONTENT_LENGTH, len_val);
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let etag = format!("\"{}\"", img.checksum.as_deref().unwrap_or(&img.id));
+    if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+        resp_headers.insert(header::ETAG, etag_val);
     }
     if let Some(checksum) = &img.checksum
         && let Ok(md5_val) = HeaderValue::from_str(checksum)
     {
         resp_headers.insert("content-md5", md5_val);
+    }
+
+    if let Some((start, end, total)) = range_spec {
+        let length = end - start + 1;
+        let (rx, _) = store.get_range_stream(&loc.value, start, Some(length)).await?;
+        if let Ok(len_val) = HeaderValue::from_str(&length.to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, len_val);
+        }
+        if let Ok(cr_val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            resp_headers.insert(header::CONTENT_RANGE, cr_val);
+        }
+        let body = Body::new(MpscBody { rx });
+        return Ok((StatusCode::PARTIAL_CONTENT, resp_headers, body).into_response());
+    }
+
+    let (rx, size_hint) = store.get_stream(&loc.value).await?;
+    let content_len = size_hint.or(known_total);
+    if let Some(len) = content_len
+        && let Ok(len_val) = HeaderValue::from_str(&len.to_string())
+    {
+        resp_headers.insert(header::CONTENT_LENGTH, len_val);
     }
 
     let body = Body::new(MpscBody { rx });

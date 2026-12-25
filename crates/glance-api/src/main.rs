@@ -60,12 +60,15 @@ fn build_store_registry(cfg: &GlanceConfig) -> StoreRegistry {
                     .unwrap_or_else(|| cfg.filesystem_store_datadir.clone());
                 registry.register(Arc::new(FileStore::new(name, datadir)));
             }
-            "http" => match HttpStore::new(name) {
-                Ok(http) => registry.register(Arc::new(http)),
-                Err(err) => {
-                    tracing::warn!(backend = %name, error = %err, "failed to initialize http store");
+            "http" => {
+                let allow_private = opt_bool("http_allow_private_ips");
+                match HttpStore::new_with_options(name, allow_private) {
+                    Ok(http) => registry.register(Arc::new(http)),
+                    Err(err) => {
+                        tracing::warn!(backend = %name, error = %err, "failed to initialize http store");
+                    }
                 }
-            },
+            }
             "rbd" => {
                 let pool = opt("rbd_store_pool").unwrap_or_else(|| cfg.rbd_store_pool.clone());
                 let user = opt("rbd_store_user").or_else(|| cfg.rbd_store_user.clone());

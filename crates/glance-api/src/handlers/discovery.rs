@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use glance_db::images::get_usage_bytes;
 use glance_policy::PolicyTarget;
@@ -14,9 +14,13 @@ use crate::auth::{authenticate, authorize};
 use crate::error::ApiError;
 use crate::state::AppState;
 
+const OPENSTACK_IMAGE_IMPORT_METHODS: HeaderName =
+    HeaderName::from_static("openstack-image-import-methods");
+
 /// Ordered Glance v2 API version list advertised on `/` and `/versions`.
 const API_VERSIONS: &[(&str, &str)] = &[
-    ("v2.17", "CURRENT"),
+    ("v2.18", "CURRENT"),
+    ("v2.17", "SUPPORTED"),
     ("v2.16", "SUPPORTED"),
     ("v2.15", "SUPPORTED"),
     ("v2.14", "SUPPORTED"),
@@ -36,13 +40,46 @@ const API_VERSIONS: &[(&str, &str)] = &[
     ("v2.0", "SUPPORTED"),
 ];
 
-fn versions_payload(state: &AppState) -> Value {
-    let base = state
+fn derive_public_base_url(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(ep) = state
         .config
         .public_endpoint
         .as_deref()
-        .unwrap_or("")
-        .trim_end_matches('/');
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ep.trim_end_matches('/').to_string();
+    }
+
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "https")
+        .unwrap_or_else(|| "http".to_string());
+
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        });
+
+    match host {
+        Some(h) => format!("{proto}://{h}"),
+        None => String::new(),
+    }
+}
+
+fn versions_payload(state: &AppState, headers: &HeaderMap) -> Value {
+    let base = derive_public_base_url(state, headers);
 
     let versions: Vec<Value> = API_VERSIONS
         .iter()
@@ -65,13 +102,19 @@ fn versions_payload(state: &AppState) -> Value {
 }
 
 /// `GET /` — API version discovery (public).
-pub async fn get_versions_root(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::MULTIPLE_CHOICES, Json(versions_payload(&state)))
+pub async fn get_versions_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    (
+        StatusCode::MULTIPLE_CHOICES,
+        Json(versions_payload(&state, &headers)),
+    )
 }
 
 /// `GET /versions` — API version discovery (public).
-pub async fn get_versions(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, Json(versions_payload(&state)))
+pub async fn get_versions(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    (StatusCode::OK, Json(versions_payload(&state, &headers)))
 }
 
 /// `GET /healthcheck` — liveness check (public).
@@ -102,6 +145,16 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+fn import_methods_headers(methods: &[String]) -> HeaderMap {
+    let mut resp_headers = HeaderMap::new();
+    if !methods.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&methods.join(","))
+    {
+        resp_headers.insert(OPENSTACK_IMAGE_IMPORT_METHODS, val);
+    }
+    resp_headers
+}
+
 /// `GET /v2/info/import/detail` — admin/service import methods and plugin details.
 pub async fn info_import_detail(
     State(state): State<AppState>,
@@ -119,8 +172,10 @@ pub async fn info_import_detail(
     } else {
         Vec::new()
     };
+    let resp_headers = import_methods_headers(&methods);
     Ok((
         StatusCode::OK,
+        resp_headers,
         Json(json!({
             "import-methods": {
                 "description": "Import methods supported by glance-rs",
@@ -143,8 +198,10 @@ pub async fn info_import(
     } else {
         Vec::new()
     };
+    let resp_headers = import_methods_headers(&methods);
     Ok((
         StatusCode::OK,
+        resp_headers,
         Json(json!({
             "import-methods": {
                 "description": "Import methods supported by glance-rs",

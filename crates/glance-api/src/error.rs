@@ -1,7 +1,7 @@
 //! OpenStack Glance-style JSON error responses and error conversions.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use glance_auth::AuthError;
 use glance_db::DbError;
@@ -18,6 +18,8 @@ pub struct ApiError {
     pub explanation: String,
     /// Canonical HTTP status title.
     pub title: &'static str,
+    /// Optional extra HTTP headers (e.g. `Accept-Patch`, `Content-Range`).
+    pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 #[derive(Serialize)]
@@ -35,12 +37,29 @@ impl ApiError {
             status,
             explanation: explanation.into(),
             title,
+            headers: Vec::new(),
         }
+    }
+
+    /// Attach an extra response header to this error response.
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
     }
 
     /// Return `400 Bad Request`.
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, msg)
+    }
+
+    /// Return `415 Unsupported Media Type`.
+    pub fn unsupported_media_type(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
+    }
+
+    /// Return `416 Range Not Satisfiable`.
+    pub fn range_not_satisfiable(msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::RANGE_NOT_SATISFIABLE, msg)
     }
 
     /// Return `401 Unauthorized`.
@@ -81,7 +100,11 @@ impl IntoResponse for ApiError {
             code: self.status.as_u16(),
             title: self.title,
         };
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        for (name, value) in self.headers {
+            resp.headers_mut().insert(name, value);
+        }
+        resp
     }
 }
 

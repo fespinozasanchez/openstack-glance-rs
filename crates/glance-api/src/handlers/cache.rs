@@ -6,8 +6,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use glance_db::UpsertCachedImage;
 use glance_db::cache::{
-    clear_cache, delete_cached_image, get_cached_nodes, list_cached_images, upsert_cached_image,
+    clear_cache, delete_cached_image, get_cached_nodes, get_cached_nodes_for_image,
+    list_cached_images, upsert_cached_image,
 };
+use glance_db::images::get_image as db_get_image;
 use glance_policy::PolicyTarget;
 use serde_json::{Value, json};
 
@@ -135,7 +137,8 @@ pub async fn get_cache_nodes(
         &PolicyTarget::default(),
     )?;
     let db = state.require_db()?;
-    let nodes: Vec<Value> = get_cached_nodes(db.pool())
+    let _ = db_get_image(db.pool(), &image_id).await?;
+    let nodes: Vec<Value> = get_cached_nodes_for_image(db.pool(), &image_id)
         .await?
         .into_iter()
         .map(|n| {

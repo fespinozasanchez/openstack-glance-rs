@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use glance_db::images::get_image as db_get_image;
 use glance_db::members::{
@@ -133,7 +133,12 @@ pub async fn create_member(
         },
     )
     .await?;
-    Ok((StatusCode::OK, Json(member_to_json(&created))))
+    let location = format!("/v2/images/{}/members/{}", created.image_id, created.member);
+    Ok((
+        StatusCode::OK,
+        [(header::LOCATION, location)],
+        Json(member_to_json(&created)),
+    ))
 }
 
 /// `GET /v2/images/{id}/members/{member_id}` — inspect a single sharing member.
