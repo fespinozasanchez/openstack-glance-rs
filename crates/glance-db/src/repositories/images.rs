@@ -42,10 +42,102 @@ async fn hydrate_image(pool: &MySqlPool, row: ImageRow) -> Result<ImageView, DbE
     Ok(ImageView::from_row(row, properties, tags, locations))
 }
 
+/// Resolve an API `sort_key` and `sort_dir` to validated SQL column & direction.
+pub fn resolve_sort(sort_key: Option<&str>, sort_dir: Option<&str>) -> (&'static str, &'static str) {
+    let col = match sort_key {
+        Some("name") => "i.name",
+        Some("status") => "i.status",
+        Some("size") => "i.size",
+        Some("updated_at") => "i.updated_at",
+        Some("disk_format") => "i.disk_format",
+        Some("container_format") => "i.container_format",
+        Some("id") => "i.id",
+        _ => "i.created_at",
+    };
+    let dir = match sort_dir {
+        Some(d) if d.eq_ignore_ascii_case("asc") => "ASC",
+        _ => "DESC",
+    };
+    (col, dir)
+}
+
+fn push_marker_clause<'a, T>(
+    qb: &mut QueryBuilder<'a, MySql>,
+    sort_col: &'static str,
+    sort_dir: &'static str,
+    marker_id: &str,
+    marker_val: Option<T>,
+) where
+    T: sqlx::Encode<'a, MySql> + sqlx::Type<MySql> + Clone + Send + 'a,
+{
+    let op = if sort_dir == "ASC" { ">" } else { "<" };
+    let id = marker_id.to_string();
+    qb.push(" AND (");
+    match marker_val {
+        Some(val) => {
+            qb.push("(")
+                .push(sort_col)
+                .push(" ")
+                .push(op)
+                .push(" ")
+                .push_bind(val.clone())
+                .push(")");
+            if sort_dir == "DESC" {
+                qb.push(" OR (").push(sort_col).push(" IS NULL)");
+            }
+            qb.push(" OR (")
+                .push(sort_col)
+                .push(" = ")
+                .push_bind(val)
+                .push(" AND i.id ")
+                .push(op)
+                .push(" ")
+                .push_bind(id)
+                .push(")");
+        }
+        None => {
+            if sort_dir == "ASC" {
+                qb.push("(")
+                    .push(sort_col)
+                    .push(" IS NOT NULL) OR (")
+                    .push(sort_col)
+                    .push(" IS NULL AND i.id > ")
+                    .push_bind(id)
+                    .push(")");
+            } else {
+                qb.push(sort_col)
+                    .push(" IS NULL AND i.id < ")
+                    .push_bind(id);
+            }
+        }
+    }
+    qb.push(")");
+}
+
 pub async fn list_images(
     pool: &MySqlPool,
     filters: &ImageFilters,
 ) -> Result<Vec<ImageView>, DbError> {
+    let (sort_col, sort_dir) = resolve_sort(
+        filters.sort_key.as_deref(),
+        filters.sort_dir.as_deref(),
+    );
+
+    let marker_row: Option<ImageRow> = if let Some(marker) = &filters.marker {
+        let row: Option<ImageRow> = sqlx::query_as(
+            "SELECT id, name, size, status, created_at, updated_at, deleted_at, deleted, \
+             disk_format, container_format, checksum, owner, min_disk, min_ram, protected, \
+             virtual_size, visibility, os_hidden, os_hash_algo, os_hash_value \
+             FROM images WHERE id = ? AND deleted = 0",
+        )
+        .bind(marker)
+        .fetch_optional(pool)
+        .await?;
+        Some(row.ok_or_else(|| DbError::Invalid(format!("cannot find marker image '{marker}'")))?)
+    } else {
+        None
+    };
+
     let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
         "SELECT i.id, i.name, i.size, i.status, i.created_at, i.updated_at, i.deleted_at, \
          i.deleted, i.disk_format, i.container_format, i.checksum, i.owner, i.min_disk, \
@@ -84,7 +176,22 @@ pub async fn list_images(
         .push_bind(tag)
         .push(")");
     }
-    if let Some(member_id) = &filters.member_id {
+    if let Some(proj) = &filters.visible_to_project {
+        qb.push(" AND (i.owner = ")
+            .push_bind(proj)
+            .push(" OR i.visibility IN ('public', 'community') OR (i.visibility = 'shared' AND EXISTS (SELECT 1 FROM image_members m WHERE m.image_id = i.id AND m.deleted = 0 AND m.member = ")
+            .push_bind(proj);
+        match filters.member_status.as_deref() {
+            Some("all") => {}
+            Some(ms) => {
+                qb.push(" AND m.status = ").push_bind(ms.to_string());
+            }
+            None => {
+                qb.push(" AND m.status = 'accepted'");
+            }
+        }
+        qb.push(")))");
+    } else if let Some(member_id) = &filters.member_id {
         qb.push(
             " AND EXISTS (SELECT 1 FROM image_members m WHERE m.image_id = i.id AND m.deleted = 0 AND m.member = ",
         )
@@ -96,29 +203,41 @@ pub async fn list_images(
         }
         qb.push(")");
     }
-    if let Some(marker) = &filters.marker {
-        qb.push(" AND i.id > ").push_bind(marker);
+    if let Some(m) = &marker_row {
+        match sort_col {
+            "i.id" => {
+                let op = if sort_dir == "ASC" { ">" } else { "<" };
+                qb.push(" AND i.id ")
+                    .push(op)
+                    .push(" ")
+                    .push_bind(m.id.clone());
+            }
+            "i.name" => push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, m.name.clone()),
+            "i.status" => {
+                push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, Some(m.status.clone()))
+            }
+            "i.size" => push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, m.size),
+            "i.updated_at" => push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, m.updated_at),
+            "i.disk_format" => {
+                push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, m.disk_format.clone())
+            }
+            "i.container_format" => push_marker_clause(
+                &mut qb,
+                sort_col,
+                sort_dir,
+                &m.id,
+                m.container_format.clone(),
+            ),
+            _ => push_marker_clause(&mut qb, sort_col, sort_dir, &m.id, Some(m.created_at)),
+        }
     }
 
-    let sort_col = match filters.sort_key.as_deref() {
-        Some("name") => "i.name",
-        Some("status") => "i.status",
-        Some("size") => "i.size",
-        Some("updated_at") => "i.updated_at",
-        Some("disk_format") => "i.disk_format",
-        Some("container_format") => "i.container_format",
-        Some("id") => "i.id",
-        _ => "i.created_at",
-    };
-    let sort_dir = match filters.sort_dir.as_deref() {
-        Some("asc") | Some("ASC") => "ASC",
-        _ => "DESC",
-    };
     qb.push(" ORDER BY ")
         .push(sort_col)
         .push(" ")
         .push(sort_dir)
-        .push(", i.id ASC");
+        .push(", i.id ")
+        .push(sort_dir);
 
     if let Some(limit) = filters.limit {
         qb.push(" LIMIT ").push_bind(limit.max(0));
@@ -214,25 +333,28 @@ pub async fn update_image(
     let existing = get_image(pool, image_id).await?;
     let now = Utc::now().naive_utc();
 
+    let name = match &patch.name {
+        Some(v) => v.as_deref(),
+        None => existing.name.as_deref(),
+    };
+    let disk_format = match &patch.disk_format {
+        Some(v) => v.as_deref(),
+        None => existing.disk_format.as_deref(),
+    };
+    let container_format = match &patch.container_format {
+        Some(v) => v.as_deref(),
+        None => existing.container_format.as_deref(),
+    };
+
     sqlx::query(
         "UPDATE images SET name = ?, status = ?, disk_format = ?, container_format = ?, \
          owner = ?, min_disk = ?, min_ram = ?, protected = ?, virtual_size = ?, \
          visibility = ?, os_hidden = ?, updated_at = ? WHERE id = ? AND deleted = 0",
     )
-    .bind(patch.name.as_ref().or(existing.name.as_ref()))
+    .bind(name)
     .bind(patch.status.as_deref().unwrap_or(&existing.status))
-    .bind(
-        patch
-            .disk_format
-            .as_ref()
-            .or(existing.disk_format.as_ref()),
-    )
-    .bind(
-        patch
-            .container_format
-            .as_ref()
-            .or(existing.container_format.as_ref()),
-    )
+    .bind(disk_format)
+    .bind(container_format)
     .bind(patch.owner.as_ref().or(existing.owner.as_ref()))
     .bind(patch.min_disk.unwrap_or(existing.min_disk))
     .bind(patch.min_ram.unwrap_or(existing.min_ram))

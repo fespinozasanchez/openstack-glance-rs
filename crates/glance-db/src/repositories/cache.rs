@@ -92,3 +92,20 @@ pub async fn get_cached_nodes(pool: &MySqlPool) -> Result<Vec<NodeReferenceView>
     .await?;
     Ok(rows)
 }
+
+pub async fn get_cached_nodes_for_image(
+    pool: &MySqlPool,
+    image_id: &str,
+) -> Result<Vec<NodeReferenceView>, DbError> {
+    let rows = sqlx::query_as::<_, NodeReferenceView>(
+        "SELECT DISTINCT n.node_reference_id, n.node_reference_url \
+         FROM node_reference n \
+         INNER JOIN cached_images c ON c.node_reference_id = n.node_reference_id \
+         WHERE c.image_id = ? \
+         ORDER BY n.node_reference_id ASC",
+    )
+    .bind(image_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

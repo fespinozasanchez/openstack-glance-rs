@@ -403,6 +403,14 @@ pub async fn delete_property(
     Ok(())
 }
 
+pub async fn delete_all_properties(pool: &MySqlPool, namespace_id: i32) -> Result<u64, DbError> {
+    let res = sqlx::query("DELETE FROM metadef_properties WHERE namespace_id = ?")
+        .bind(namespace_id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 // --- Objects ---
 
 pub async fn list_objects(
@@ -502,6 +510,14 @@ pub async fn delete_object(
         )));
     }
     Ok(())
+}
+
+pub async fn delete_all_objects(pool: &MySqlPool, namespace_id: i32) -> Result<u64, DbError> {
+    let res = sqlx::query("DELETE FROM metadef_objects WHERE namespace_id = ?")
+        .bind(namespace_id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
 }
 
 // --- Tags ---

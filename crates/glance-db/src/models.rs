@@ -74,6 +74,10 @@ pub struct ImageFilters {
     pub tag: Option<String>,
     pub member_id: Option<String>,
     pub member_status: Option<String>,
+    /// When set for non-admin callers, enforces Glance visibility rules:
+    /// owned images, `public`/`community` images, or `shared` images where
+    /// the project has a matching member status (default: `accepted`).
+    pub visible_to_project: Option<String>,
     pub limit: Option<i64>,
     pub marker: Option<String>,
     pub sort_key: Option<String>,
@@ -235,10 +239,13 @@ pub struct NewImage {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateImage {
-    pub name: Option<String>,
+    /// `None` = unchanged, `Some(None)` = clear to SQL `NULL`, `Some(Some(v))` = set value.
+    pub name: Option<Option<String>>,
     pub status: Option<String>,
-    pub disk_format: Option<String>,
-    pub container_format: Option<String>,
+    /// `None` = unchanged, `Some(None)` = clear to SQL `NULL`, `Some(Some(v))` = set value.
+    pub disk_format: Option<Option<String>>,
+    /// `None` = unchanged, `Some(None)` = clear to SQL `NULL`, `Some(Some(v))` = set value.
+    pub container_format: Option<Option<String>>,
     pub owner: Option<String>,
     pub min_disk: Option<i32>,
     pub min_ram: Option<i32>,

@@ -353,3 +353,41 @@ async fn connect_rejects_invalid_database_url() {
     let err = GlanceStore::connect("not-a-valid-mysql-url", None, 4).await;
     assert!(matches!(err, Err(DbError::Invalid(_))));
 }
+
+#[test]
+fn location_matches_store_handles_compact_and_spaced_json() {
+    use glance_db::locations::location_matches_store;
+
+    assert!(location_matches_store(Some(r#"{"store":"rbd"}"#), "rbd"));
+    assert!(location_matches_store(Some(r#"{"store": "rbd"}"#), "rbd"));
+    assert!(location_matches_store(
+        Some(r#"{"extra":1,"store":"file"}"#),
+        "file"
+    ));
+    assert!(!location_matches_store(Some(r#"{"store":"file-backup"}"#), "file"));
+    assert!(!location_matches_store(Some(r#"{"store":"file"}"#), "rbd"));
+    assert!(!location_matches_store(Some("not-json"), "file"));
+    assert!(!location_matches_store(None, "file"));
+}
+
+#[test]
+fn resolve_sort_and_update_image_nullable_fields() {
+    use glance_db::UpdateImage;
+    use glance_db::images::resolve_sort;
+
+    assert_eq!(resolve_sort(None, None), ("i.created_at", "DESC"));
+    assert_eq!(resolve_sort(Some("name"), Some("asc")), ("i.name", "ASC"));
+    assert_eq!(resolve_sort(Some("size"), Some("ASC")), ("i.size", "ASC"));
+    assert_eq!(resolve_sort(Some("id"), Some("desc")), ("i.id", "DESC"));
+    assert_eq!(resolve_sort(Some("unknown_col"), Some("asc")), ("i.created_at", "ASC"));
+
+    let u = UpdateImage {
+        name: Some(None),
+        disk_format: Some(Some("qcow2".to_string())),
+        container_format: None,
+        ..Default::default()
+    };
+    assert_eq!(u.name, Some(None));
+    assert_eq!(u.disk_format, Some(Some("qcow2".to_string())));
+    assert_eq!(u.container_format, None);
+}
