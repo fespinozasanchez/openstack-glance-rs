@@ -530,6 +530,13 @@ pub async fn patch_image(
         .ok_or_else(|| ApiError::bad_request("PATCH body must be a JSON array of operations"))?;
     let patch = apply_json_patch(ops)?;
 
+    if let Some(new_owner) = &patch.owner
+        && existing.owner.as_deref() != Some(new_owner.as_str())
+        && !identity.is_admin
+    {
+        return Err(ApiError::forbidden("Only admin may change image owner"));
+    }
+
     if let Some(vis) = &patch.visibility {
         if vis == "public" {
             authorize(&state, &identity, "publicize_image", &target)?;
@@ -794,6 +801,24 @@ pub async fn import_image(
             return Err(err);
         }
     };
+
+    if state.config.image_size_cap > 0 && data.len() as u64 > state.config.image_size_cap {
+        if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
+            tracing::error!(
+                image_id = %image_id,
+                error = %revert_err,
+                "failed to revert image status after import size cap violation"
+            );
+        }
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Imported image size {} exceeds configured limit {}",
+                data.len(),
+                state.config.image_size_cap
+            ),
+        ));
+    }
 
     let stored = match target_store
         .put(&image_id, data, &state.config.hashing_algorithm)
