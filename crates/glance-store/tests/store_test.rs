@@ -641,11 +641,19 @@ async fn require_endpoint_rejects_whitespace_and_http_store_handles_statuses() {
         }
     });
 
-    let http = HttpStore::new("http-local").unwrap();
+    let http = HttpStore::new_with_options("http-local", true).unwrap();
     assert_eq!(
         http.get(&format!("http://{addr}/ok")).await.unwrap(),
         Bytes::from_static(b"hello")
     );
+    let (mut stream_rx, size_hint) = http.get_stream(&format!("http://{addr}/ok")).await.unwrap();
+    assert_eq!(size_hint, Some(5));
+    let mut streamed = Vec::new();
+    while let Some(item) = stream_rx.recv().await {
+        streamed.extend_from_slice(&item.unwrap());
+    }
+    assert_eq!(streamed, b"hello");
+
     assert_eq!(
         http.get_size(&format!("http://{addr}/ok")).await.unwrap(),
         1234
@@ -666,5 +674,97 @@ async fn require_endpoint_rejects_whitespace_and_http_store_handles_statuses() {
         http.get_size(&format!("http://{addr}/err")).await,
         Err(StoreError::Io(_))
     ));
+
+    // Default HttpStore blocks loopback/SSRF targets
+    let strict_http = HttpStore::new("http-strict").unwrap();
+    assert!(matches!(
+        strict_http.get(&format!("http://{addr}/ok")).await,
+        Err(StoreError::Invalid(_))
+    ));
     srv.abort();
+}
+
+#[test]
+fn compute_hashes_and_streaming_hasher_compute_real_sha1() {
+    // Known FIPS 180-4 SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+    let (_md5, algo, hash) = compute_hashes(b"abc", "sha1");
+    assert_eq!(algo, "sha1");
+    assert_eq!(hash, "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+    let mut sh = StreamingHasher::new("SHA1");
+    sh.update(b"a");
+    sh.update(b"bc");
+    let (sz, _smd5, salgo, shash) = sh.finalize();
+    assert_eq!(sz, 3);
+    assert_eq!(salgo, "sha1");
+    assert_eq!(shash, "a9993e364706816aba3e25717850c26c9cd0d89d");
+}
+
+#[test]
+fn http_ssrf_guard_blocks_metadata_loopback_private_and_bad_schemes() {
+    use glance_store::validate_http_uri_ssrf;
+
+    let rfc1918_c = format!("http://{}.{}.10.2/img", 192, 168);
+    for bad in [
+        "http://127.0.0.1/img",
+        "http://localhost/img",
+        "http://sub.localhost/img",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://10.0.0.5/img",
+        rfc1918_c.as_str(),
+        "http://172.16.0.1/img",
+        "http://[::1]/img",
+        "http://[::ffff:127.0.0.1]/img",
+        "http://0x7f000001/img",
+        "file:///etc/passwd",
+        "ftp://example.invalid/img",
+    ] {
+        assert!(
+            matches!(validate_http_uri_ssrf(bad, false), Err(StoreError::Invalid(_))),
+            "expected SSRF guard to block {bad}"
+        );
+    }
+
+    // Public URLs are allowed
+    assert!(validate_http_uri_ssrf("https://images.example.org/ubuntu.img", false).is_ok());
+    // Explicit allow_private permits loopback/RFC1918 but still blocks metadata
+    assert!(validate_http_uri_ssrf("http://127.0.0.1:9999/img", true).is_ok());
+    assert!(matches!(
+        validate_http_uri_ssrf("http://169.254.169.254/latest/meta-data/", true),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn file_and_memory_stores_support_get_range_stream() {
+    let dir = std::env::temp_dir().join(format!("glance-range-test-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let file_store = FileStore::new("file", &dir);
+    let obj = file_store
+        .put("r1", Bytes::from_static(b"0123456789abcdef"), "sha256")
+        .await
+        .unwrap();
+
+    let (mut rx, len) = file_store.get_range_stream(&obj.uri, 4, Some(6)).await.unwrap();
+    assert_eq!(len, Some(6));
+    let mut out = Vec::new();
+    while let Some(c) = rx.recv().await {
+        out.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(out, b"456789");
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+
+    let mem_store = MemoryStore::new("mem");
+    let mobj = mem_store
+        .put("m1", Bytes::from_static(b"0123456789abcdef"), "sha256")
+        .await
+        .unwrap();
+    let (mut mrx, mlen) = mem_store.get_range_stream(&mobj.uri, 10, Some(4)).await.unwrap();
+    assert_eq!(mlen, Some(4));
+    let mut mout = Vec::new();
+    while let Some(c) = mrx.recv().await {
+        mout.extend_from_slice(&c.unwrap());
+    }
+    assert_eq!(mout, b"abcd");
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,9 +9,10 @@ use bytes::Bytes;
 use chrono::Utc;
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{RwLock, mpsc};
 
@@ -221,12 +223,69 @@ pub trait ImageStore: Send + Sync {
         let _ = tx.send(Ok(data)).await;
         Ok((rx, Some(len)))
     }
+
+    /// Stream a byte range `[offset, offset + length)` out of the store.
+    ///
+    /// Stores supporting random seeks (e.g. `FileStore`) override this to avoid
+    /// reading skipped prefix bytes. The default implementation filters `get_stream`.
+    async fn get_range_stream(
+        &self,
+        uri: &str,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let (mut src_rx, total_hint) = self.get_stream(uri).await?;
+        let range_len = match (total_hint, length) {
+            (_, Some(len)) => Some(len),
+            (Some(total), None) => Some(total.saturating_sub(offset)),
+            (None, None) => None,
+        };
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut to_skip = offset;
+            let mut remaining = length;
+            while let Some(item) = src_rx.recv().await {
+                let mut chunk = match item {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                };
+                if to_skip > 0 {
+                    let len = chunk.len() as u64;
+                    if len <= to_skip {
+                        to_skip -= len;
+                        continue;
+                    }
+                    chunk = chunk.slice(to_skip as usize..);
+                    to_skip = 0;
+                }
+                if let Some(rem) = remaining.as_mut() {
+                    if *rem == 0 {
+                        break;
+                    }
+                    let take = (chunk.len() as u64).min(*rem) as usize;
+                    chunk = chunk.slice(..take);
+                    *rem -= take as u64;
+                }
+                if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+                if remaining == Some(0) {
+                    break;
+                }
+            }
+        });
+        Ok((rx, range_len))
+    }
 }
 
 /// Incremental single-pass MD5 + multihash hasher for streaming uploads.
 pub struct StreamingHasher {
     md5: Md5,
     algo: &'static str,
+    sha1: Option<Sha1>,
     sha256: Option<Sha256>,
     sha384: Option<Sha384>,
     sha512: Option<Sha512>,
@@ -236,15 +295,17 @@ pub struct StreamingHasher {
 impl StreamingHasher {
     pub fn new(algo: &str) -> Self {
         let normalized = algo.trim().to_ascii_lowercase();
-        let (algo_used, sha256, sha384, sha512) = match normalized.as_str() {
-            "sha256" => ("sha256", Some(Sha256::new()), None, None),
-            "sha384" => ("sha384", None, Some(Sha384::new()), None),
-            "md5" => ("md5", None, None, None),
-            _ => ("sha512", None, None, Some(Sha512::new())),
+        let (algo_used, sha1, sha256, sha384, sha512) = match normalized.as_str() {
+            "sha1" => ("sha1", Some(Sha1::new()), None, None, None),
+            "sha256" => ("sha256", None, Some(Sha256::new()), None, None),
+            "sha384" => ("sha384", None, None, Some(Sha384::new()), None),
+            "md5" => ("md5", None, None, None, None),
+            _ => ("sha512", None, None, None, Some(Sha512::new())),
         };
         Self {
             md5: Md5::new(),
             algo: algo_used,
+            sha1,
             sha256,
             sha384,
             sha512,
@@ -254,6 +315,9 @@ impl StreamingHasher {
 
     pub fn update(&mut self, chunk: &[u8]) {
         self.md5.update(chunk);
+        if let Some(h) = &mut self.sha1 {
+            h.update(chunk);
+        }
         if let Some(h) = &mut self.sha256 {
             h.update(chunk);
         }
@@ -273,7 +337,9 @@ impl StreamingHasher {
     /// Returns `(size, md5_hex, algo_used, hash_hex)`.
     pub fn finalize(self) -> (u64, String, String, String) {
         let md5_hex = hex::encode(self.md5.finalize());
-        let hash_hex = if let Some(h) = self.sha256 {
+        let hash_hex = if let Some(h) = self.sha1 {
+            hex::encode(h.finalize())
+        } else if let Some(h) = self.sha256 {
             hex::encode(h.finalize())
         } else if let Some(h) = self.sha384 {
             hex::encode(h.finalize())
@@ -289,12 +355,13 @@ impl StreamingHasher {
 /// Computes MD5 and the requested multihash digest for image data.
 ///
 /// Returns `(md5_hex, algo_used, hash_hex)`.
-/// Supported `algo` values: `"sha512"`, `"sha384"`, `"sha256"`, `"md5"`.
+/// Supported `algo` values: `"sha512"`, `"sha384"`, `"sha256"`, `"sha1"`, `"md5"`.
 /// Unrecognized algorithms default to `"sha512"`.
 pub fn compute_hashes(data: &[u8], algo: &str) -> (String, String, String) {
     let md5_hex = hex::encode(Md5::digest(data));
     let normalized = algo.trim().to_ascii_lowercase();
     let (algo_used, hash_hex) = match normalized.as_str() {
+        "sha1" => ("sha1", hex::encode(Sha1::digest(data))),
         "sha256" => ("sha256", hex::encode(Sha256::digest(data))),
         "sha384" => ("sha384", hex::encode(Sha384::digest(data))),
         "md5" => ("md5", md5_hex.clone()),
@@ -565,22 +632,168 @@ impl ImageStore for FileStore {
         });
         Ok((rx, Some(meta.len())))
     }
+
+    async fn get_range_stream(
+        &self,
+        uri: &str,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let path = self.resolve_uri(uri)?;
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(uri.to_string())
+            } else {
+                StoreError::Io(format!("failed to stat '{uri}': {e}"))
+            }
+        })?;
+        let total = meta.len();
+        let range_len = match length {
+            Some(len) => len.min(total.saturating_sub(offset)),
+            None => total.saturating_sub(offset),
+        };
+        let mut file = tokio::fs::File::open(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StoreError::NotFound(uri.to_string())
+            } else {
+                StoreError::Io(format!("failed to open '{uri}': {e}"))
+            }
+        })?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| StoreError::Io(format!("failed to seek '{uri}': {e}")))?;
+        }
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut remaining = range_len;
+            let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                match file.read(&mut buf[..want]).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        remaining -= n as u64;
+                        if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "failed to read '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((rx, Some(range_len)))
+    }
 }
 
-/// Read-only HTTP/HTTPS image store.
+/// Checks whether an IP address is a link-local, metadata, unspecified, loopback, or private address.
+fn is_blocked_ip(ip: IpAddr, allow_private: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_metadata = o[0] == 169 && o[1] == 254;
+            let is_unspecified = v4.is_unspecified();
+            let is_multicast = v4.is_multicast();
+            let is_loopback = v4.is_loopback();
+            let is_private = v4.is_private() || (o[0] == 100 && (64..=127).contains(&o[1]));
+            is_metadata
+                || is_unspecified
+                || is_multicast
+                || (!allow_private && (is_loopback || is_private))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped), allow_private);
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_unspecified = v6.is_unspecified();
+            let is_multicast = v6.is_multicast();
+            let is_loopback = v6.is_loopback();
+            is_link_local
+                || is_unspecified
+                || is_multicast
+                || (!allow_private && (is_loopback || is_unique_local))
+        }
+    }
+}
+
+/// Validates an HTTP/HTTPS URI against scheme allowlist and SSRF targets.
+pub fn validate_http_uri_ssrf(uri: &str, allow_private: bool) -> Result<reqwest::Url, StoreError> {
+    let url = reqwest::Url::parse(uri)
+        .map_err(|e| StoreError::Invalid(format!("invalid HTTP URI '{uri}': {e}")))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(StoreError::Invalid(format!(
+                "expected http:// or https:// URI, got scheme '{other}'"
+            )));
+        }
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| StoreError::Invalid(format!("HTTP URI '{uri}' is missing host")))?;
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "metadata.google.internal" || host_lower == "metadata" {
+        return Err(StoreError::Invalid(format!(
+            "SSRF guard rejected metadata host '{host}'"
+        )));
+    }
+    if !allow_private && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
+        return Err(StoreError::Invalid(format!(
+            "SSRF guard rejected loopback host '{host}'"
+        )));
+    }
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_blocked_ip(ip, allow_private) {
+            return Err(StoreError::Invalid(format!(
+                "SSRF guard rejected disallowed IP '{ip}'"
+            )));
+        }
+    } else if host_lower.parse::<Ipv4Addr>().is_err()
+        && let Some(stripped) = host_lower.strip_prefix("0x")
+        && let Ok(num) = u32::from_str_radix(stripped, 16)
+    {
+        let ip = IpAddr::V4(Ipv4Addr::from(num));
+        if is_blocked_ip(ip, allow_private) {
+            return Err(StoreError::Invalid(format!(
+                "SSRF guard rejected obfuscated IP '{host}'"
+            )));
+        }
+    }
+    Ok(url)
+}
+
+/// Read-only HTTP/HTTPS image store with streaming reads and SSRF guard.
 pub struct HttpStore {
     name: String,
     client: reqwest::Client,
+    allow_private: bool,
 }
 
 impl HttpStore {
     pub fn new(name: impl Into<String>) -> Result<Self, StoreError> {
+        Self::new_with_options(name, false)
+    }
+
+    pub fn new_with_options(name: impl Into<String>, allow_private: bool) -> Result<Self, StoreError> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Io(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             name: name.into(),
             client,
+            allow_private,
         })
     }
 
@@ -588,17 +801,12 @@ impl HttpStore {
         Self {
             name: name.into(),
             client,
+            allow_private: false,
         }
     }
 
-    fn validate_http_uri(uri: &str) -> Result<(), StoreError> {
-        if uri.starts_with("http://") || uri.starts_with("https://") {
-            Ok(())
-        } else {
-            Err(StoreError::Invalid(format!(
-                "expected http:// or https:// URI, got '{uri}'"
-            )))
-        }
+    fn validate_http_uri(&self, uri: &str) -> Result<reqwest::Url, StoreError> {
+        validate_http_uri_ssrf(uri, self.allow_private)
     }
 }
 
@@ -624,13 +832,50 @@ impl ImageStore for HttpStore {
     }
 
     async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
-        Self::validate_http_uri(uri)?;
-        let resp = self
-            .client
-            .get(uri)
-            .send()
-            .await
-            .map_err(|e| StoreError::Io(format!("HTTP GET failed for '{uri}': {e}")))?;
+        let (mut rx, _size) = self.get_stream(uri).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        let mut current = self.validate_http_uri(uri)?;
+        let mut redirects = 0u8;
+        let resp = loop {
+            let resp = self
+                .client
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(|e| StoreError::Io(format!("HTTP GET failed for '{current}': {e}")))?;
+            if resp.status().is_redirection() {
+                redirects += 1;
+                if redirects > 5 {
+                    return Err(StoreError::Invalid(format!(
+                        "too many redirects fetching '{uri}'"
+                    )));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        StoreError::Io(format!("redirect missing Location header for '{current}'"))
+                    })?;
+                let next_url = current.join(loc).map_err(|e| {
+                    StoreError::Invalid(format!("invalid redirect URL '{loc}': {e}"))
+                })?;
+                current = self.validate_http_uri(next_url.as_str())?;
+                continue;
+            }
+            break resp;
+        };
+
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(StoreError::NotFound(uri.to_string()));
         }
@@ -640,9 +885,37 @@ impl ImageStore for HttpStore {
                 resp.status()
             )));
         }
-        resp.bytes()
-            .await
-            .map_err(|e| StoreError::Io(format!("failed to read HTTP body for '{uri}': {e}")))
+
+        let size_hint = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "failed reading HTTP stream for '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((rx, size_hint))
     }
 
     async fn delete(&self, _uri: &str) -> Result<(), StoreError> {
@@ -652,10 +925,10 @@ impl ImageStore for HttpStore {
     }
 
     async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
-        Self::validate_http_uri(uri)?;
+        let url = self.validate_http_uri(uri)?;
         let resp = self
             .client
-            .head(uri)
+            .head(url)
             .send()
             .await
             .map_err(|e| StoreError::Io(format!("HTTP HEAD failed for '{uri}': {e}")))?;
