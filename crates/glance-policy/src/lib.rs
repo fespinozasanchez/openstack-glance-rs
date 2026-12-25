@@ -178,11 +178,11 @@ fn is_admin(ctx: &PolicyContext) -> bool {
 }
 
 fn is_member(ctx: &PolicyContext) -> bool {
-    has_role(ctx, "member") || has_role(ctx, "admin")
+    is_admin(ctx) || has_role(ctx, "member")
 }
 
 fn is_reader(ctx: &PolicyContext) -> bool {
-    has_role(ctx, "reader") || has_role(ctx, "member") || has_role(ctx, "admin")
+    is_admin(ctx) || has_role(ctx, "reader") || has_role(ctx, "member")
 }
 
 fn is_owner(ctx: &PolicyContext, target: &PolicyTarget) -> bool {

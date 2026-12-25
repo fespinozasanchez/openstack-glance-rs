@@ -77,6 +77,17 @@ async fn keystone_http_validator_parses_token_and_caches_result() {
                         }
                     }"#,
                 )
+            } else if req.contains("service-token") {
+                (
+                    "200 OK",
+                    r#"{
+                        "token": {
+                            "user": { "id": "u-svc", "name": "nova" },
+                            "project": { "id": "p-svc", "name": "service" },
+                            "roles": [ { "name": "service" } ]
+                        }
+                    }"#,
+                )
             } else {
                 ("401 Unauthorized", r#"{"error":{"message":"invalid"}}"#)
             };
@@ -107,6 +118,13 @@ async fn keystone_http_validator_parses_token_and_caches_result() {
         .expect("cached validation");
     assert_eq!(second, first);
     assert_eq!(hits.load(Ordering::SeqCst), 1, "second call must hit cache");
+
+    let svc = validator
+        .validate("service-token")
+        .await
+        .expect("service token validation");
+    assert_eq!(svc.user_id, "u-svc");
+    assert!(svc.is_admin, "role:service must align with glance-policy is_admin");
 
     let err = validator
         .validate("bad-token")

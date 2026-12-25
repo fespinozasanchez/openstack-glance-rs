@@ -228,7 +228,9 @@ impl KeystoneTokenResponse {
     fn into_identity(self) -> Result<AuthIdentity, AuthError> {
         let token = self.token;
         let roles: Vec<String> = token.roles.into_iter().map(|r| r.name).collect();
-        let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case("admin"));
+        let is_admin = roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("service"));
         let system_scope = token
             .system
             .and_then(|s| if s.all { Some("all".to_string()) } else { None });
