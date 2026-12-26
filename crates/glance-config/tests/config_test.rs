@@ -362,3 +362,112 @@ fn parses_host_port_quotes_backends_and_percent_decode_edge_cases() {
     assert_eq!(cfg_pct.database_ssl_ca.as_deref(), Some("/etc/ssl/ca0.pem%2"));
     assert_eq!(cfg_pct.database_url, "mysql://db.example.invalid/glance");
 }
+
+#[test]
+fn parses_and_validates_p1_options_from_ini_and_env() {
+    let ini = r#"
+    [DEFAULT]
+    transport_url = rabbit://user:pass@mq.example.invalid:5672/
+    property_protection_file = /etc/glance/property-protections.conf
+    property_protection_rule_format = POLICIES
+    delayed_delete = true
+    scrub_time = 600
+    scrub_pool_size = 4
+    image_property_quota = 64
+    image_tag_quota = -1
+    image_location_quota = 5
+    image_member_quota = 32
+
+    [oslo_policy]
+    policy_file = /etc/glance/policy.yaml
+
+    [oslo_messaging_notifications]
+    driver = messagingv2
+    exchange = glance_custom
+    topics = notifications, audit
+
+    [image_conversion]
+    output_format = raw
+
+    [glance_download]
+    allow_private_ips = true
+    region_endpoints = RegionTwo=https://glance2.example.invalid:9292/
+    "#;
+
+    let cfg = GlanceConfig::from_str_ini(ini).expect("valid p1 ini");
+    cfg.validate().expect("valid p1 config");
+    assert_eq!(cfg.policy_file.as_deref(), Some("/etc/glance/policy.yaml"));
+    assert_eq!(
+        cfg.transport_url.as_deref(),
+        Some("rabbit://user:pass@mq.example.invalid:5672/")
+    );
+    assert_eq!(cfg.notification_driver.as_deref(), Some("messagingv2"));
+    assert_eq!(cfg.notification_exchange, "glance_custom");
+    assert_eq!(cfg.notification_topics, vec!["notifications", "audit"]);
+    assert_eq!(
+        cfg.property_protection_file.as_deref(),
+        Some("/etc/glance/property-protections.conf")
+    );
+    assert_eq!(cfg.property_protection_rule_format, "policies");
+    assert!(cfg.delayed_delete);
+    assert_eq!(cfg.scrub_time, 600);
+    assert_eq!(cfg.scrub_pool_size, 4);
+    assert_eq!(cfg.image_property_quota, 64);
+    assert_eq!(cfg.image_tag_quota, -1);
+    assert_eq!(cfg.image_location_quota, 5);
+    assert_eq!(cfg.image_member_quota, 32);
+    assert_eq!(cfg.image_conversion_output_format.as_deref(), Some("raw"));
+    assert!(cfg.glance_download_allow_private_ips);
+    assert_eq!(
+        cfg.glance_region_endpoints.get("RegionTwo").map(String::as_str),
+        Some("https://glance2.example.invalid:9292")
+    );
+
+    let mut env_cfg = GlanceConfig::default();
+    env_cfg
+        .apply_env_with(|k| match k {
+            "GLANCE_POLICY_FILE" => Some("/tmp/policy.yaml".to_string()),
+            "GLANCE_TRANSPORT_URL" => Some("amqp://mq2.example.invalid/".to_string()),
+            "GLANCE_NOTIFICATION_DRIVER" => Some("LOG".to_string()),
+            "GLANCE_NOTIFICATION_EXCHANGE" => Some("ex2".to_string()),
+            "GLANCE_NOTIFICATION_TOPICS" => Some("t1,t2".to_string()),
+            "GLANCE_PROPERTY_PROTECTION_FILE" => Some("/tmp/pp.ini".to_string()),
+            "GLANCE_PROPERTY_PROTECTION_RULE_FORMAT" => Some("roles".to_string()),
+            "GLANCE_DELAYED_DELETE" => Some("yes".to_string()),
+            "GLANCE_SCRUB_TIME" => Some("120".to_string()),
+            "GLANCE_SCRUB_POOL_SIZE" => Some("2".to_string()),
+            "GLANCE_IMAGE_PROPERTY_QUOTA" => Some("10".to_string()),
+            "GLANCE_IMAGE_TAG_QUOTA" => Some("20".to_string()),
+            "GLANCE_IMAGE_LOCATION_QUOTA" => Some("3".to_string()),
+            "GLANCE_IMAGE_MEMBER_QUOTA" => Some("4".to_string()),
+            "GLANCE_IMAGE_CONVERSION_OUTPUT_FORMAT" => Some("QCOW2".to_string()),
+            "GLANCE_DOWNLOAD_ALLOW_PRIVATE_IPS" => Some("1".to_string()),
+            _ => None,
+        })
+        .expect("env overrides");
+    env_cfg.validate().expect("valid env config");
+    assert_eq!(env_cfg.policy_file.as_deref(), Some("/tmp/policy.yaml"));
+    assert_eq!(env_cfg.notification_driver.as_deref(), Some("log"));
+    assert_eq!(env_cfg.notification_exchange, "ex2");
+    assert_eq!(env_cfg.notification_topics, vec!["t1", "t2"]);
+    assert!(env_cfg.delayed_delete);
+    assert_eq!(env_cfg.scrub_time, 120);
+    assert_eq!(env_cfg.scrub_pool_size, 2);
+    assert_eq!(env_cfg.image_conversion_output_format.as_deref(), Some("qcow2"));
+    assert!(env_cfg.glance_download_allow_private_ips);
+
+    // Invalid property_protection_rule_format
+    let mut bad_pp = GlanceConfig::default();
+    bad_pp.property_protection_rule_format = "yaml".to_string();
+    assert!(matches!(bad_pp.validate(), Err(ConfigError::Validation(_))));
+
+    // Zero scrub_pool_size
+    let mut bad_scrub = GlanceConfig::default();
+    bad_scrub.scrub_pool_size = 0;
+    assert!(matches!(bad_scrub.validate(), Err(ConfigError::Validation(_))));
+
+    // Invalid image_conversion.output_format
+    let mut bad_conv = GlanceConfig::default();
+    bad_conv.image_conversion_output_format = Some("iso".to_string());
+    assert!(matches!(bad_conv.validate(), Err(ConfigError::Validation(_))));
+}

@@ -36,6 +36,22 @@ pub const DEFAULT_IMAGE_SIZE_CAP: u64 = 1_099_511_627_776;
 pub const DEFAULT_IMAGE_CACHE_MAX_SIZE: u64 = 10_737_418_240;
 /// Default worker identifier.
 pub const DEFAULT_WORKER_ID: &str = "glance-rs";
+/// Default notification exchange name.
+pub const DEFAULT_NOTIFICATION_EXCHANGE: &str = "glance";
+/// Default notification topic name.
+pub const DEFAULT_NOTIFICATION_TOPIC: &str = "notifications";
+/// Default property protection rule format.
+pub const DEFAULT_PROPERTY_PROTECTION_RULE_FORMAT: &str = "roles";
+/// Default scrubber pool size.
+pub const DEFAULT_SCRUB_POOL_SIZE: usize = 1;
+/// Default image property quota.
+pub const DEFAULT_IMAGE_PROPERTY_QUOTA: i64 = 128;
+/// Default image tag quota.
+pub const DEFAULT_IMAGE_TAG_QUOTA: i64 = 128;
+/// Default image location quota.
+pub const DEFAULT_IMAGE_LOCATION_QUOTA: i64 = 10;
+/// Default image member quota.
+pub const DEFAULT_IMAGE_MEMBER_QUOTA: i64 = 128;
 
 /// PyMySQL-specific URL query parameters stripped when normalizing database URLs.
 const PYMYSQL_STRIPPED_PARAMS: &[&str] = &[
@@ -154,6 +170,40 @@ pub struct GlanceConfig {
     pub image_cache_max_size: u64,
     /// Identifier for this Glance worker instance.
     pub worker_id: String,
+    /// Optional path to `policy.yaml` (`[oslo_policy] policy_file`).
+    pub policy_file: Option<String>,
+    /// Optional OpenStack `oslo.messaging` transport URL (`rabbit://...` / `amqp://...`).
+    pub transport_url: Option<String>,
+    /// Notification driver (`noop`, `log`, `messagingv2`, `messaging`).
+    pub notification_driver: Option<String>,
+    /// Notification AMQP exchange name.
+    pub notification_exchange: String,
+    /// Notification AMQP topics (routing key prefix).
+    pub notification_topics: Vec<String>,
+    /// Optional path to the property protection INI file.
+    pub property_protection_file: Option<String>,
+    /// Property protection rule format (`"roles"` or `"policies"`).
+    pub property_protection_rule_format: String,
+    /// Whether deletes mark images `pending_delete` for later scrubbing.
+    pub delayed_delete: bool,
+    /// Minimum age in seconds before `pending_delete` images are scrubbed.
+    pub scrub_time: u64,
+    /// Maximum concurrent scrub operations.
+    pub scrub_pool_size: usize,
+    /// Maximum custom properties per image (negative = unlimited).
+    pub image_property_quota: i64,
+    /// Maximum tags per image (negative = unlimited).
+    pub image_tag_quota: i64,
+    /// Maximum locations per image (negative = unlimited).
+    pub image_location_quota: i64,
+    /// Maximum sharing members per image (negative = unlimited).
+    pub image_member_quota: i64,
+    /// Optional target disk format for `image_conversion` plugin (`raw`, `qcow2`, `vmdk`).
+    pub image_conversion_output_format: Option<String>,
+    /// Optional explicit per-region Glance endpoint map for `glance-download` import.
+    pub glance_region_endpoints: BTreeMap<String, String>,
+    /// Whether `glance-download` permits private/loopback HTTP targets.
+    pub glance_download_allow_private_ips: bool,
 }
 
 impl Default for GlanceConfig {
@@ -191,6 +241,23 @@ impl Default for GlanceConfig {
             image_size_cap: DEFAULT_IMAGE_SIZE_CAP,
             image_cache_max_size: DEFAULT_IMAGE_CACHE_MAX_SIZE,
             worker_id: DEFAULT_WORKER_ID.to_string(),
+            policy_file: None,
+            transport_url: None,
+            notification_driver: None,
+            notification_exchange: DEFAULT_NOTIFICATION_EXCHANGE.to_string(),
+            notification_topics: vec![DEFAULT_NOTIFICATION_TOPIC.to_string()],
+            property_protection_file: None,
+            property_protection_rule_format: DEFAULT_PROPERTY_PROTECTION_RULE_FORMAT.to_string(),
+            delayed_delete: false,
+            scrub_time: 0,
+            scrub_pool_size: DEFAULT_SCRUB_POOL_SIZE,
+            image_property_quota: DEFAULT_IMAGE_PROPERTY_QUOTA,
+            image_tag_quota: DEFAULT_IMAGE_TAG_QUOTA,
+            image_location_quota: DEFAULT_IMAGE_LOCATION_QUOTA,
+            image_member_quota: DEFAULT_IMAGE_MEMBER_QUOTA,
+            image_conversion_output_format: None,
+            glance_region_endpoints: BTreeMap::new(),
+            glance_download_allow_private_ips: false,
         }
     }
 }
@@ -248,11 +315,89 @@ impl GlanceConfig {
         if let Some(v) = get_last(&sections, "default", "worker_id") {
             cfg.worker_id = v;
         }
+        if let Some(v) = get_last(&sections, "default", "transport_url") {
+            cfg.transport_url = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "default", "property_protection_file") {
+            cfg.property_protection_file = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "default", "property_protection_rule_format") {
+            cfg.property_protection_rule_format = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = get_last(&sections, "default", "delayed_delete") {
+            cfg.delayed_delete = parse_bool(&v, "DEFAULT.delayed_delete")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "scrub_time") {
+            cfg.scrub_time = parse_u64(&v, "DEFAULT.scrub_time")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "scrub_pool_size") {
+            cfg.scrub_pool_size = parse_u64(&v, "DEFAULT.scrub_pool_size")? as usize;
+        }
+        if let Some(v) = get_last(&sections, "default", "image_property_quota") {
+            cfg.image_property_quota = parse_i64(&v, "DEFAULT.image_property_quota")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "image_tag_quota") {
+            cfg.image_tag_quota = parse_i64(&v, "DEFAULT.image_tag_quota")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "image_location_quota") {
+            cfg.image_location_quota = parse_i64(&v, "DEFAULT.image_location_quota")?;
+        }
+        if let Some(v) = get_last(&sections, "default", "image_member_quota") {
+            cfg.image_member_quota = parse_i64(&v, "DEFAULT.image_member_quota")?;
+        }
         if let Some(v) = get_last(&sections, "default", "cert_file") {
             cfg.tls_cert_file = non_empty_opt(v);
         }
         if let Some(v) = get_last(&sections, "default", "key_file") {
             cfg.tls_key_file = non_empty_opt(v);
+        }
+
+        // [oslo_policy]
+        if let Some(v) = get_last(&sections, "oslo_policy", "policy_file") {
+            cfg.policy_file = non_empty_opt(v);
+        }
+
+        // [oslo_messaging_notifications]
+        if let Some(v) = get_last(&sections, "oslo_messaging_notifications", "driver") {
+            cfg.notification_driver = non_empty_opt(v).map(|s| s.to_ascii_lowercase());
+        }
+        if let Some(v) = get_last(&sections, "oslo_messaging_notifications", "transport_url") {
+            cfg.transport_url = non_empty_opt(v);
+        }
+        if let Some(v) = get_last(&sections, "oslo_messaging_notifications", "exchange") {
+            if let Some(ex) = non_empty_opt(v) {
+                cfg.notification_exchange = ex;
+            }
+        }
+        if let Some(values) = get_all(&sections, "oslo_messaging_notifications", "topics") {
+            let topics = split_multi_values(values);
+            if !topics.is_empty() {
+                cfg.notification_topics = topics;
+            }
+        }
+
+        // [image_conversion]
+        if let Some(v) = get_last(&sections, "image_conversion", "output_format") {
+            cfg.image_conversion_output_format =
+                non_empty_opt(v).map(|s| s.to_ascii_lowercase());
+        }
+
+        // [glance_download]
+        if let Some(v) = get_last(&sections, "glance_download", "allow_private_ips") {
+            cfg.glance_download_allow_private_ips =
+                parse_bool(&v, "glance_download.allow_private_ips")?;
+        }
+        if let Some(values) = get_all(&sections, "glance_download", "region_endpoints") {
+            for entry in split_multi_values(values) {
+                if let Some((region, url)) = entry.split_once('=') {
+                    let r = region.trim();
+                    let u = url.trim();
+                    if !r.is_empty() && !u.is_empty() {
+                        cfg.glance_region_endpoints
+                            .insert(r.to_string(), u.trim_end_matches('/').to_string());
+                    }
+                }
+            }
         }
 
         // [ssl]
@@ -441,6 +586,61 @@ impl GlanceConfig {
         if let Some(v) = lookup("GLANCE_WORKER_ID") {
             self.worker_id = v;
         }
+        if let Some(v) = lookup("GLANCE_POLICY_FILE") {
+            self.policy_file = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_TRANSPORT_URL") {
+            self.transport_url = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_NOTIFICATION_DRIVER") {
+            self.notification_driver = non_empty_opt(v).map(|s| s.to_ascii_lowercase());
+        }
+        if let Some(v) = lookup("GLANCE_NOTIFICATION_EXCHANGE") {
+            if let Some(ex) = non_empty_opt(v) {
+                self.notification_exchange = ex;
+            }
+        }
+        if let Some(v) = lookup("GLANCE_NOTIFICATION_TOPICS") {
+            let topics = split_csv(&v);
+            if !topics.is_empty() {
+                self.notification_topics = topics;
+            }
+        }
+        if let Some(v) = lookup("GLANCE_PROPERTY_PROTECTION_FILE") {
+            self.property_protection_file = non_empty_opt(v);
+        }
+        if let Some(v) = lookup("GLANCE_PROPERTY_PROTECTION_RULE_FORMAT") {
+            self.property_protection_rule_format = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = lookup("GLANCE_DELAYED_DELETE") {
+            self.delayed_delete = parse_bool(&v, "GLANCE_DELAYED_DELETE")?;
+        }
+        if let Some(v) = lookup("GLANCE_SCRUB_TIME") {
+            self.scrub_time = parse_u64(&v, "GLANCE_SCRUB_TIME")?;
+        }
+        if let Some(v) = lookup("GLANCE_SCRUB_POOL_SIZE") {
+            self.scrub_pool_size = parse_u64(&v, "GLANCE_SCRUB_POOL_SIZE")? as usize;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_PROPERTY_QUOTA") {
+            self.image_property_quota = parse_i64(&v, "GLANCE_IMAGE_PROPERTY_QUOTA")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_TAG_QUOTA") {
+            self.image_tag_quota = parse_i64(&v, "GLANCE_IMAGE_TAG_QUOTA")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_LOCATION_QUOTA") {
+            self.image_location_quota = parse_i64(&v, "GLANCE_IMAGE_LOCATION_QUOTA")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_MEMBER_QUOTA") {
+            self.image_member_quota = parse_i64(&v, "GLANCE_IMAGE_MEMBER_QUOTA")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_CONVERSION_OUTPUT_FORMAT") {
+            self.image_conversion_output_format =
+                non_empty_opt(v).map(|s| s.to_ascii_lowercase());
+        }
+        if let Some(v) = lookup("GLANCE_DOWNLOAD_ALLOW_PRIVATE_IPS") {
+            self.glance_download_allow_private_ips =
+                parse_bool(&v, "GLANCE_DOWNLOAD_ALLOW_PRIVATE_IPS")?;
+        }
 
         Ok(())
     }
@@ -463,8 +663,14 @@ impl GlanceConfig {
             "swift_store_container",
             "swift_store_endpoint",
             "swift_store_auth_address",
+            "swift_store_auth_version",
             "swift_store_user",
             "swift_store_key",
+            "swift_store_project_name",
+            "swift_store_project_domain_name",
+            "swift_store_user_domain_name",
+            "swift_store_large_object_size",
+            "swift_store_large_object_chunk_size",
             "swift_store_multi_tenant",
             "swift_store_cacert",
             "swift_store_auth_token",
@@ -533,6 +739,27 @@ impl GlanceConfig {
             return Err(ConfigError::Validation(
                 "image_size_cap must be greater than 0".to_string(),
             ));
+        }
+        if !matches!(
+            self.property_protection_rule_format.as_str(),
+            "roles" | "policies"
+        ) {
+            return Err(ConfigError::Validation(format!(
+                "unsupported property_protection_rule_format '{}': expected 'roles' or 'policies'",
+                self.property_protection_rule_format
+            )));
+        }
+        if self.scrub_pool_size == 0 {
+            return Err(ConfigError::Validation(
+                "scrub_pool_size must be greater than 0".to_string(),
+            ));
+        }
+        if let Some(fmt) = &self.image_conversion_output_format
+            && !matches!(fmt.as_str(), "raw" | "qcow2" | "vmdk")
+        {
+            return Err(ConfigError::Validation(format!(
+                "unsupported image_conversion.output_format '{fmt}': expected 'raw', 'qcow2', or 'vmdk'"
+            )));
         }
         Ok(())
     }
@@ -702,6 +929,13 @@ fn parse_u64(value: &str, key: &str) -> Result<u64, ConfigError> {
     value
         .trim()
         .parse::<u64>()
+        .map_err(|e| ConfigError::Parse(format!("invalid integer '{value}' for {key}: {e}")))
+}
+
+fn parse_i64(value: &str, key: &str) -> Result<i64, ConfigError> {
+    value
+        .trim()
+        .parse::<i64>()
         .map_err(|e| ConfigError::Parse(format!("invalid integer '{value}' for {key}: {e}")))
 }
 
