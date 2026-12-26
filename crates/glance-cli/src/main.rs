@@ -2,15 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use glance_cli::{ScrubReport, build_store_registry, scrub_image_locations};
+use glance_cli::{build_store_registry, run_scrubber_daemon, run_scrubber_pass};
 use glance_config::GlanceConfig;
 use glance_db::GlanceStore;
-use glance_db::images::{
-    check_schema_tables, list_pending_delete_images, mark_image_scrubbed, mark_location_scrubbed,
-    restore_pending_delete_image,
-};
+use glance_db::images::{check_schema_tables, restore_pending_delete_image};
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -52,6 +50,12 @@ enum Commands {
         /// Restore a `pending_delete` image back to `active` instead of scrubbing.
         #[arg(long)]
         restore: Option<String>,
+        /// Run scrubber continuously as a daemon waking every `--wakeup-time` seconds.
+        #[arg(short = 'D', long)]
+        daemon: bool,
+        /// Interval in seconds between scrubber daemon passes (overrides `[DEFAULT] wakeup_time`).
+        #[arg(long)]
+        wakeup_time: Option<u64>,
     },
 }
 
@@ -154,6 +158,31 @@ fn run_doctor(cfg: &GlanceConfig) -> (bool, Vec<DoctorCheck>) {
     });
 
     (all_ok, checks)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[tokio::main]
@@ -290,7 +319,13 @@ async fn main() -> ExitCode {
             scrub_time,
             limit,
             restore,
+            daemon,
+            wakeup_time,
         } => {
+            if let Err(msg) = glance_cli::validate_scrubber_flags(daemon, restore.is_some()) {
+                eprintln!("ERROR: {msg}");
+                return ExitCode::FAILURE;
+            }
             let cfg = match load_config(cli.config.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
@@ -334,50 +369,38 @@ async fn main() -> ExitCode {
             }
 
             let effective_scrub_time = scrub_time.unwrap_or(cfg.scrub_time);
-            let pending = match list_pending_delete_images(db.pool(), effective_scrub_time, limit).await
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    eprintln!("failed to list pending_delete images: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-
+            let effective_wakeup = Duration::from_secs(wakeup_time.unwrap_or(cfg.wakeup_time));
             let stores = build_store_registry(&cfg);
-            let mut report = ScrubReport {
-                dry_run,
-                scanned_images: pending.len(),
-                ..Default::default()
-            };
 
-            for (img, locs) in &pending {
-                let img_report = scrub_image_locations(&stores, &img.id, locs, dry_run).await;
-                if !dry_run {
-                    for loc_id in img_report
-                        .locations_deleted
-                        .iter()
-                        .chain(img_report.locations_missing.iter())
+            if daemon {
+                let passes = run_scrubber_daemon(effective_wakeup, shutdown_signal(), || async {
+                    match run_scrubber_pass(&db, &stores, effective_scrub_time, limit, dry_run)
+                        .await
                     {
-                        if let Err(e) = mark_location_scrubbed(db.pool(), &img.id, *loc_id).await {
-                            eprintln!(
-                                "failed marking location {loc_id} scrubbed for '{}': {e}",
-                                img.id
+                        Ok(report) => {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&report).unwrap_or_default()
                             );
                         }
+                        Err(e) => {
+                            eprintln!("scrubber pass failed: {e}");
+                        }
                     }
-                    if img_report.finalized
-                        && let Err(e) = mark_image_scrubbed(db.pool(), &img.id).await
-                    {
-                        eprintln!("failed marking image '{}' scrubbed: {e}", img.id);
-                    }
-                }
-                if img_report.finalized {
-                    report.finalized_images += 1;
-                } else {
-                    report.failed_images += 1;
-                }
-                report.images.push(img_report);
+                })
+                .await;
+                eprintln!("scrubber daemon stopped gracefully after {passes} pass(es)");
+                return ExitCode::SUCCESS;
             }
+
+            let report =
+                match run_scrubber_pass(&db, &stores, effective_scrub_time, limit, dry_run).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
 
             println!(
                 "{}",

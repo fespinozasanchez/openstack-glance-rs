@@ -103,3 +103,79 @@ rbd_store_pool = images
     assert_eq!(reg.default_backend(), Some("fs1"));
     assert_eq!(reg.list_stores().len(), 6);
 }
+
+#[test]
+fn validate_scrubber_flags_rejects_daemon_with_restore() {
+    use glance_cli::validate_scrubber_flags;
+
+    assert!(validate_scrubber_flags(false, false).is_ok());
+    assert!(validate_scrubber_flags(true, false).is_ok());
+    assert!(validate_scrubber_flags(false, true).is_ok());
+    assert!(validate_scrubber_flags(true, true).is_err());
+}
+
+#[tokio::test]
+async fn scrubber_daemon_runs_multiple_passes_and_stops_promptly_on_shutdown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use glance_cli::run_scrubber_daemon;
+    use tokio::sync::Notify;
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(Notify::new());
+    let shutdown_wait = shutdown.clone();
+    let count_cb = count.clone();
+
+    let start = Instant::now();
+    let passes = run_scrubber_daemon(
+        Duration::from_millis(25),
+        async move {
+            shutdown_wait.notified().await;
+        },
+        move || {
+            let count_inner = count_cb.clone();
+            let shutdown_trigger = shutdown.clone();
+            async move {
+                let n = count_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 3 {
+                    shutdown_trigger.notify_one();
+                }
+            }
+        },
+    )
+    .await;
+
+    assert_eq!(passes, 3);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    // Verify shutdown interrupts a long wakeup_time immediately
+    let long_start = Instant::now();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx.send(());
+    });
+    let one_pass = run_scrubber_daemon(
+        Duration::from_secs(60),
+        async move {
+            let _ = rx.await;
+        },
+        || async {},
+    )
+    .await;
+    assert_eq!(one_pass, 1);
+    assert!(long_start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn cli_scrubber_rejects_daemon_and_restore_together() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_glance-rs-manage"))
+        .args(["scrubber", "-D", "--wakeup-time", "5", "--restore", "img-1"])
+        .output()
+        .expect("run glance-rs-manage scrubber -D --restore");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot be used together"));
+}

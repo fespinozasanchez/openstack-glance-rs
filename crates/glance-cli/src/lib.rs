@@ -1,10 +1,13 @@
 //! Shared helpers for `glance-rs-manage` (`scrubber` and store registry construction).
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use glance_config::GlanceConfig;
-use glance_db::LocationView;
+use glance_db::images::{list_pending_delete_images, mark_image_scrubbed, mark_location_scrubbed};
+use glance_db::{GlanceStore, LocationView};
 use glance_store::{
     CinderStore, FileStore, HttpStore, RbdCliStore, S3Store, StoreError, StoreRegistry, SwiftStore,
 };
@@ -201,4 +204,95 @@ pub async fn scrub_image_locations(
 
     report.finalized = report.locations_failed.is_empty();
     report
+}
+
+/// Execute a single scrubber pass against `db` and `stores`.
+pub async fn run_scrubber_pass(
+    db: &GlanceStore,
+    stores: &StoreRegistry,
+    scrub_time: u64,
+    limit: i64,
+    dry_run: bool,
+) -> Result<ScrubReport, String> {
+    let pending = list_pending_delete_images(db.pool(), scrub_time, limit)
+        .await
+        .map_err(|e| format!("failed to list pending_delete images: {e}"))?;
+
+    let mut report = ScrubReport {
+        dry_run,
+        scanned_images: pending.len(),
+        ..Default::default()
+    };
+
+    for (img, locs) in &pending {
+        let img_report = scrub_image_locations(stores, &img.id, locs, dry_run).await;
+        if !dry_run {
+            for loc_id in img_report
+                .locations_deleted
+                .iter()
+                .chain(img_report.locations_missing.iter())
+            {
+                if let Err(e) = mark_location_scrubbed(db.pool(), &img.id, *loc_id).await {
+                    eprintln!(
+                        "failed marking location {loc_id} scrubbed for '{}': {e}",
+                        img.id
+                    );
+                }
+            }
+            if img_report.finalized
+                && let Err(e) = mark_image_scrubbed(db.pool(), &img.id).await
+            {
+                eprintln!("failed marking image '{}' scrubbed: {e}", img.id);
+            }
+        }
+        if img_report.finalized {
+            report.finalized_images += 1;
+        } else {
+            report.failed_images += 1;
+        }
+        report.images.push(img_report);
+    }
+
+    Ok(report)
+}
+
+/// Validate mutual-exclusion rules for scrubber CLI flags (matching upstream).
+pub fn validate_scrubber_flags(daemon: bool, has_restore: bool) -> Result<(), &'static str> {
+    if daemon && has_restore {
+        return Err("the --restore and --daemon options cannot be used together");
+    }
+    Ok(())
+}
+
+/// Run the scrubber daemon loop until `shutdown` resolves.
+///
+/// Executes one pass immediately, then sleeps `wakeup_time` between subsequent
+/// passes while waking promptly when `shutdown` completes. Returns total passes run.
+pub async fn run_scrubber_daemon<F, Fut, S>(
+    wakeup_time: Duration,
+    shutdown: S,
+    mut on_pass: F,
+) -> usize
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+    S: Future<Output = ()>,
+{
+    let mut passes = 0usize;
+    tokio::pin!(shutdown);
+
+    loop {
+        passes += 1;
+        on_pass().await;
+
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                break;
+            }
+            _ = tokio::time::sleep(wakeup_time) => {}
+        }
+    }
+
+    passes
 }
