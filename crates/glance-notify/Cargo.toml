@@ -7,9 +7,13 @@ description = "Event notification publisher abstraction for glance-rs"
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
+lapin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
