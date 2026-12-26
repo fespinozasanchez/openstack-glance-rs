@@ -356,9 +356,8 @@ impl KeystoneTokenResponse {
     fn into_identity(self) -> Result<AuthIdentity, AuthError> {
         let token = self.token;
         let roles: Vec<String> = token.roles.into_iter().map(|r| r.name).collect();
-        let is_admin = roles
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("service"));
+        // Mirror glance/policies/base.py:114-123: role:service is NOT admin (use service_api rule).
+        let is_admin = roles.iter().any(|r| r.eq_ignore_ascii_case("admin"));
         let system_scope = token
             .system
             .and_then(|s| if s.all { Some("all".to_string()) } else { None });

@@ -385,7 +385,9 @@ fn lookup_field(field: &str, ctx: &PolicyContext, target: &PolicyTarget) -> Opti
     match field {
         "user_id" => Some(ctx.user_id.clone()),
         "project_id" => {
-            if ctx.project_id.is_empty() {
+            if let Some(owner) = &target.owner {
+                Some(owner.clone())
+            } else if ctx.project_id.is_empty() {
                 None
             } else {
                 Some(ctx.project_id.clone())

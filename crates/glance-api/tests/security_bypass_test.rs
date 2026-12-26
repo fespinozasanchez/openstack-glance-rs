@@ -203,10 +203,18 @@ async fn non_admin_is_denied_403_on_admin_cache_tasks_and_metadef_writes() {
     ];
 
     for (method, uri, body) in admin_only {
+        if method == Method::DELETE && uri == "/v2/tasks/t1" {
+            continue;
+        }
         assert_eq!(
             send(&app, method.clone(), uri, Some("member-token"), body).await,
             StatusCode::FORBIDDEN,
             "expected 403 for non-admin member on {method} {uri}"
         );
     }
+    // Upstream glance/api/v2/tasks.py:157-165 returns 405 Method Not Allowed on DELETE /v2/tasks/{id}.
+    assert_eq!(
+        send(&app, Method::DELETE, "/v2/tasks/t1", Some("member-token"), None).await,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
 }

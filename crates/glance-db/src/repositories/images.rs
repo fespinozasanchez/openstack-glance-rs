@@ -176,6 +176,22 @@ pub async fn list_images(
         .push_bind(tag)
         .push(")");
     }
+    for tag in &filters.tags {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM image_tags t WHERE t.image_id = i.id AND t.deleted = 0 AND t.value = ",
+        )
+        .push_bind(tag)
+        .push(")");
+    }
+    if let Some(min) = filters.size_min {
+        qb.push(" AND i.size >= ").push_bind(min);
+    }
+    if let Some(max) = filters.size_max {
+        qb.push(" AND i.size <= ").push_bind(max);
+    }
+    if let Some(cs) = &filters.checksum {
+        qb.push(" AND i.checksum = ").push_bind(cs);
+    }
     if let Some(proj) = &filters.visible_to_project {
         qb.push(" AND (i.owner = ")
             .push_bind(proj)

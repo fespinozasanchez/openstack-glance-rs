@@ -124,7 +124,10 @@ async fn keystone_http_validator_parses_token_and_caches_result() {
         .await
         .expect("service token validation");
     assert_eq!(svc.user_id, "u-svc");
-    assert!(svc.is_admin, "role:service must align with glance-policy is_admin");
+    assert!(
+        !svc.is_admin,
+        "role:service must NOT grant is_admin (use service_api rule per glance/policies/base.py)"
+    );
 
     let err = validator
         .validate("bad-token")

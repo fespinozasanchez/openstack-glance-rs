@@ -21,38 +21,36 @@ fn fmt_dt(dt: chrono::NaiveDateTime) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// `GET /v2/cache` — list cached images across nodes.
+/// `GET /v2/cache` — list cached and queued images across nodes.
 pub async fn list_cache(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
+    authorize(&state, &identity, "cache_list", &PolicyTarget::default())?;
     let db = state.require_db()?;
-    let cached: Vec<Value> = list_cached_images(db.pool())
-        .await?
-        .into_iter()
-        .map(|c| {
-            json!({
+    let rows = list_cached_images(db.pool()).await?;
+    let mut cached = Vec::new();
+    let mut queued = Vec::new();
+    for c in rows {
+        if c.size == 0 && c.checksum.is_none() {
+            queued.push(Value::String(c.image_id));
+        } else {
+            cached.push(json!({
                 "image_id": c.image_id,
                 "last_accessed": fmt_dt(c.last_accessed),
                 "last_modified": fmt_dt(c.last_modified),
                 "size": c.size,
                 "hits": c.hits,
                 "checksum": c.checksum,
-            })
-        })
-        .collect();
+            }));
+        }
+    }
     Ok((
         StatusCode::OK,
         Json(json!({
             "cached_images": cached,
-            "queued_images": [],
+            "queued_images": queued,
         })),
     ))
 }
@@ -63,45 +61,42 @@ pub async fn delete_all_cache(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
+    authorize(&state, &identity, "cache_delete", &PolicyTarget::default())?;
     let db = state.require_db()?;
     clear_cache(db.pool()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `PUT /v2/cache/{image_id}` — queue/register an image in the cache (`202 Accepted`).
+/// `PUT /v2/cache/{image_id}` — queue an active image in the cache (`202 Accepted`).
 pub async fn queue_cache_image(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(image_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
+    authorize(&state, &identity, "cache_image", &PolicyTarget::default())?;
     let db = state.require_db()?;
-    let nodes = get_cached_nodes(db.pool()).await?;
-    if let Some(node) = nodes.first() {
-        let _ = upsert_cached_image(
-            db.pool(),
-            &UpsertCachedImage {
-                image_id,
-                size: 0,
-                hits: 0,
-                checksum: None,
-                node_reference_id: node.node_reference_id,
-            },
-        )
-        .await?;
+    let img = db_get_image(db.pool(), &image_id).await?;
+    if img.status != "active" {
+        return Err(ApiError::bad_request(
+            "Only images with status active can be targeted for queueing",
+        ));
     }
+    let nodes = get_cached_nodes(db.pool()).await?;
+    let node = nodes
+        .first()
+        .ok_or_else(|| ApiError::internal("No cache node registered in node_reference"))?;
+    upsert_cached_image(
+        db.pool(),
+        &UpsertCachedImage {
+            image_id,
+            size: 0,
+            hits: 0,
+            checksum: None,
+            node_reference_id: node.node_reference_id,
+        },
+    )
+    .await?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -112,12 +107,7 @@ pub async fn delete_cache_image(
     Path(image_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
+    authorize(&state, &identity, "cache_delete", &PolicyTarget::default())?;
     let db = state.require_db()?;
     delete_cached_image(db.pool(), &image_id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -133,7 +123,7 @@ pub async fn get_cache_nodes(
     authorize(
         &state,
         &identity,
-        "manage_image_cache",
+        "list_cached_nodes",
         &PolicyTarget::default(),
     )?;
     let db = state.require_db()?;
@@ -163,26 +153,48 @@ pub async fn clean_cache(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
+    authorize(&state, &identity, "cache_clean", &PolicyTarget::default())?;
+    let db = state.require_db()?;
+    let rows = list_cached_images(db.pool()).await?;
+    for c in rows {
+        if c.size == 0 && c.checksum.is_none() {
+            delete_cached_image(db.pool(), &c.image_id).await?;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v2/cache/prune` — prune old cache entries (`204 No Content`).
+/// `POST /v2/cache/prune` — prune old cache entries and return pruned counts JSON.
 pub async fn prune_cache(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let identity = authenticate(&state, &headers).await?;
-    authorize(
-        &state,
-        &identity,
-        "manage_image_cache",
-        &PolicyTarget::default(),
-    )?;
-    Ok(StatusCode::NO_CONTENT)
+    authorize(&state, &identity, "cache_prune", &PolicyTarget::default())?;
+    let db = state.require_db()?;
+    let rows = list_cached_images(db.pool()).await?;
+    let max_bytes = i64::try_from(state.config.image_cache_max_size).unwrap_or(i64::MAX);
+    let mut total_size: i64 = rows.iter().map(|c| c.size).sum();
+    let mut total_files_pruned: u64 = 0;
+    let mut total_bytes_pruned: i64 = 0;
+    if max_bytes > 0 {
+        let mut by_lru = rows;
+        by_lru.sort_by_key(|c| c.last_accessed);
+        for c in by_lru {
+            if total_size <= max_bytes {
+                break;
+            }
+            delete_cached_image(db.pool(), &c.image_id).await?;
+            total_size -= c.size;
+            total_bytes_pruned += c.size;
+            total_files_pruned += 1;
+        }
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "total_files_pruned": total_files_pruned,
+            "total_bytes_pruned": total_bytes_pruned,
+        })),
+    ))
 }

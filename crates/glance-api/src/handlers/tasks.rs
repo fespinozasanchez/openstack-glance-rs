@@ -5,8 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use glance_db::tasks::{
-    create_task as db_create_task, delete_task as db_delete_task, get_task as db_get_task,
-    list_tasks as db_list_tasks,
+    create_task as db_create_task, get_task as db_get_task, list_tasks as db_list_tasks,
 };
 use glance_db::{NewTask, TaskView};
 use glance_policy::PolicyTarget;
@@ -134,15 +133,18 @@ pub async fn get_task(
     Ok((StatusCode::OK, Json(task_to_json(task))))
 }
 
-/// `DELETE /v2/tasks/{id}` — soft-delete a task (`204 No Content`).
+/// `DELETE /v2/tasks/{id}` — upstream `glance/api/v2/tasks.py:157-165` returns `405 Method Not Allowed`.
 pub async fn delete_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(task_id): Path<String>,
+    Path(_task_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let identity = authenticate(&state, &headers).await?;
-    authorize(&state, &identity, "tasks_api_access", &PolicyTarget::default())?;
-    let db = state.require_db()?;
-    db_delete_task(db.pool(), &task_id).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let _identity = authenticate(&state, &headers).await?;
+    Ok((
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "GET")],
+        Json(json!({
+            "message": "Tasks cannot be deleted."
+        })),
+    ))
 }

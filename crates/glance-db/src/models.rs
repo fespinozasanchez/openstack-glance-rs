@@ -72,6 +72,10 @@ pub struct ImageFilters {
     pub container_format: Option<String>,
     pub os_hidden: Option<bool>,
     pub tag: Option<String>,
+    pub tags: Vec<String>,
+    pub size_min: Option<i64>,
+    pub size_max: Option<i64>,
+    pub checksum: Option<String>,
     pub member_id: Option<String>,
     pub member_status: Option<String>,
     /// When set for non-admin callers, enforces Glance visibility rules:

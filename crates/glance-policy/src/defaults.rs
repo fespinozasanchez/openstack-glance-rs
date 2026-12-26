@@ -1,4 +1,4 @@
-//! Default Glance `2026.2` `oslo.policy` rule definitions.
+//! Default Glance `2026.2` `oslo.policy` rule definitions (1:1 with `glance/policies/*.py`).
 
 use std::collections::HashMap;
 
@@ -7,32 +7,44 @@ pub fn default_rules() -> HashMap<String, String> {
     let mut rules = HashMap::new();
 
     let entries: &[(&str, &str)] = &[
-        // Reusable base rules
-        (
-            "context_is_admin",
-            "is_admin:True or role:admin or role:service",
-        ),
-        ("project_member", "rule:context_is_admin or role:member"),
-        (
-            "project_reader",
-            "rule:context_is_admin or role:reader or role:member",
-        ),
+        // Reusable base rules (glance/policies/base.py)
+        ("default", ""),
+        ("context_is_admin", "is_admin:True or role:admin"),
+        ("service_api", "role:service or role:admin"),
+        ("project_member", "role:member and project_id:%(project_id)s"),
+        ("project_reader", "role:reader and project_id:%(project_id)s"),
         (
             "is_public_or_community",
             "'public':%(visibility)s or 'community':%(visibility)s or 'True':%(is_public)s",
         ),
-        // Admin-only image lifecycle and service operations
+        // Image lifecycle and service operations (glance/policies/image.py)
         ("publicize_image", "rule:context_is_admin"),
-        ("communitize_image", "rule:context_is_admin"),
-        ("deactivate", "rule:context_is_admin"),
-        ("reactivate", "rule:context_is_admin"),
+        (
+            "communitize_image",
+            "rule:context_is_admin or (role:member and project_id:%(project_id)s)",
+        ),
+        (
+            "deactivate",
+            "rule:context_is_admin or (role:member and project_id:%(project_id)s)",
+        ),
+        (
+            "reactivate",
+            "rule:context_is_admin or (role:member and project_id:%(project_id)s)",
+        ),
         ("copy_image", "rule:context_is_admin"),
         ("tasks_api_access", "rule:context_is_admin"),
         ("get_task", "rule:context_is_admin"),
         ("get_tasks", "rule:context_is_admin"),
         ("add_task", "rule:context_is_admin"),
-        ("manage_image_cache", "rule:context_is_admin"),
         ("stores_info_detail", "rule:context_is_admin"),
+        // Cache rules (glance/policies/cache.py + image.py)
+        ("manage_image_cache", "rule:context_is_admin"),
+        ("cache_list", "rule:context_is_admin"),
+        ("cache_image", "rule:context_is_admin"),
+        ("cache_delete", "rule:context_is_admin"),
+        ("cache_clean", "rule:context_is_admin"),
+        ("cache_prune", "rule:context_is_admin"),
+        ("list_cached_nodes", "rule:context_is_admin"),
         // Admin-only metadef write operations
         ("modify_metadef_namespace", "rule:context_is_admin"),
         ("add_metadef_namespace", "rule:context_is_admin"),
@@ -53,23 +65,24 @@ pub fn default_rules() -> HashMap<String, String> {
         // Image creation
         (
             "add_image",
-            "rule:context_is_admin or (rule:project_member and (None:%(owner)s or project_id:%(owner)s))",
+            "rule:context_is_admin or (rule:project_member and project_id:%(owner)s)",
         ),
         // Image listing
         ("get_images", "rule:context_is_admin or rule:project_reader"),
         // Image read/download/location read
         (
             "get_image",
-            "rule:context_is_admin or (rule:project_reader and (project_id:%(owner)s or rule:is_public_or_community or project_id:%(member)s))",
+            "rule:context_is_admin or ((role:reader or role:member) and (project_id:%(project_id)s or project_id:%(member_id)s or 'community':%(visibility)s or 'public':%(visibility)s or 'shared':%(visibility)s or 'True':%(is_public)s))",
         ),
         (
             "download_image",
-            "rule:context_is_admin or (rule:project_reader and (project_id:%(owner)s or rule:is_public_or_community or project_id:%(member)s))",
+            "rule:context_is_admin or (role:member and (project_id:%(project_id)s or project_id:%(member_id)s or 'community':%(visibility)s or 'public':%(visibility)s or 'shared':%(visibility)s or 'True':%(is_public)s))",
         ),
         (
             "get_image_location",
-            "rule:context_is_admin or (rule:project_reader and (project_id:%(owner)s or rule:is_public_or_community or project_id:%(member)s))",
+            "rule:context_is_admin or rule:project_reader",
         ),
+        ("fetch_image_location", "rule:service_api"),
         // Image mutating rules
         (
             "delete_image",
@@ -83,13 +96,14 @@ pub fn default_rules() -> HashMap<String, String> {
             "upload_image",
             "rule:context_is_admin or (rule:project_member and project_id:%(owner)s)",
         ),
-        (
-            "delete_image_location",
-            "rule:context_is_admin or (rule:project_member and project_id:%(owner)s)",
-        ),
+        ("delete_image_location", "rule:context_is_admin"),
         (
             "set_image_location",
-            "rule:context_is_admin or (rule:project_member and project_id:%(owner)s)",
+            "rule:context_is_admin or rule:project_member",
+        ),
+        (
+            "add_image_location",
+            "rule:service_api or (rule:project_member and project_id:%(owner)s)",
         ),
         // Image member rules
         (
@@ -102,15 +116,15 @@ pub fn default_rules() -> HashMap<String, String> {
         ),
         (
             "get_members",
-            "rule:context_is_admin or (rule:project_reader and project_id:%(owner)s)",
+            "rule:context_is_admin or (role:reader and (project_id:%(project_id)s or project_id:%(member_id)s))",
         ),
         (
             "get_member",
-            "rule:context_is_admin or (rule:project_reader and (project_id:%(owner)s or project_id:%(member)s))",
+            "rule:context_is_admin or (role:reader and (project_id:%(project_id)s or project_id:%(member_id)s))",
         ),
         (
             "modify_member",
-            "rule:context_is_admin or (rule:project_member and project_id:%(member)s)",
+            "rule:context_is_admin or (role:member and project_id:%(member_id)s)",
         ),
         // Metadef read rules
         (

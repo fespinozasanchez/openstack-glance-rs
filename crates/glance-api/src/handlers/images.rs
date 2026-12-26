@@ -331,8 +331,18 @@ pub fn apply_json_patch(ops: &[Value]) -> Result<UpdateImage, ApiError> {
                             Some(Some(s.to_string()))
                         };
                     }
-                    "owner" => patch.owner = value.as_str().map(ToOwned::to_owned),
-                    "virtual_size" => patch.virtual_size = value.as_i64(),
+                    "owner" => {
+                        let s = value.as_str().ok_or_else(|| {
+                            ApiError::bad_request("owner must be a string")
+                        })?;
+                        patch.owner = Some(s.to_string());
+                    }
+                    "virtual_size" => {
+                        let n = value.as_i64().ok_or_else(|| {
+                            ApiError::bad_request("virtual_size must be an integer")
+                        })?;
+                        patch.virtual_size = Some(n);
+                    }
                     "tags" => {
                         // Handled separately by patch_image against image_tags table.
                     }
@@ -396,10 +406,6 @@ pub async fn list_images(
     let db = state.require_db()?;
 
     let mut filters = ImageFilters::default();
-    let mut size_min: Option<i64> = None;
-    let mut size_max: Option<i64> = None;
-    let mut checksum_filter: Option<String> = None;
-    let mut tag_filters: Vec<String> = Vec::new();
     let mut requested_limit: Option<i64> = None;
 
     for (k, v) in &params {
@@ -423,11 +429,11 @@ pub async fn list_images(
             "name" => filters.name = Some(v.clone()),
             "disk_format" => filters.disk_format = Some(v.clone()),
             "container_format" => filters.container_format = Some(v.clone()),
-            "tag" => tag_filters.push(v.clone()),
+            "tag" => filters.tags.push(v.clone()),
             "os_hidden" => filters.os_hidden = v.parse::<bool>().ok(),
-            "size_min" => size_min = v.parse::<i64>().ok(),
-            "size_max" => size_max = v.parse::<i64>().ok(),
-            "checksum" => checksum_filter = Some(v.clone()),
+            "size_min" => filters.size_min = v.parse::<i64>().ok(),
+            "size_max" => filters.size_max = v.parse::<i64>().ok(),
+            "checksum" => filters.checksum = Some(v.clone()),
             "member_status" => {
                 if !matches!(v.as_str(), "pending" | "accepted" | "rejected" | "all") {
                     return Err(ApiError::bad_request(format!(
@@ -444,41 +450,11 @@ pub async fn list_images(
         filters.visible_to_project = Some(identity.project_id.clone());
     }
 
-    if let Some(first_tag) = tag_filters.first() {
-        filters.tag = Some(first_tag.clone());
-    }
     if let Some(lim) = requested_limit {
         filters.limit = Some(lim.saturating_add(1));
     }
 
     let mut rows = db_list_images(db.pool(), &filters).await?;
-
-    // Apply in-memory secondary filters for fields not in ImageFilters.
-    rows.retain(|img| {
-        if let Some(min) = size_min
-            && img.size.unwrap_or(0) < min
-        {
-            return false;
-        }
-        if let Some(max) = size_max
-            && img.size.unwrap_or(0) > max
-        {
-            return false;
-        }
-        if let Some(cs) = &checksum_filter
-            && img.checksum.as_deref() != Some(cs.as_str())
-        {
-            return false;
-        }
-        if tag_filters.len() > 1 {
-            for t in &tag_filters[1..] {
-                if !img.tags.contains(t) {
-                    return false;
-                }
-            }
-        }
-        true
-    });
 
     let mut next_link: Option<String> = None;
     if let Some(lim) = requested_limit
@@ -782,13 +758,17 @@ pub async fn patch_image(
         let op = op_val.get("op").and_then(Value::as_str).unwrap_or("");
         match op {
             "add" | "replace" => {
-                let desired: Vec<String> = op_val
+                let raw_tags = op_val
                     .get("value")
                     .and_then(Value::as_array)
-                    .ok_or_else(|| ApiError::bad_request("tags must be an array of strings"))?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect();
+                    .ok_or_else(|| ApiError::bad_request("tags must be an array of strings"))?;
+                let mut desired = Vec::with_capacity(raw_tags.len());
+                for v in raw_tags {
+                    let s = v.as_str().ok_or_else(|| {
+                        ApiError::bad_request("tags items must all be strings")
+                    })?;
+                    desired.push(s.to_string());
+                }
                 enforce_quota(
                     desired.len(),
                     state.config.image_tag_quota,
@@ -796,12 +776,12 @@ pub async fn patch_image(
                 )?;
                 for old_tag in &existing.tags {
                     if !desired.contains(old_tag) {
-                        let _ = glance_db::repositories::tags::delete_tag(
+                        glance_db::repositories::tags::delete_tag(
                             db.pool(),
                             &image_id,
                             old_tag,
                         )
-                        .await;
+                        .await?;
                     }
                 }
                 for t in &desired {
@@ -811,9 +791,8 @@ pub async fn patch_image(
             }
             "remove" => {
                 for old_tag in &existing.tags {
-                    let _ =
-                        glance_db::repositories::tags::delete_tag(db.pool(), &image_id, old_tag)
-                            .await;
+                    glance_db::repositories::tags::delete_tag(db.pool(), &image_id, old_tag)
+                        .await?;
                 }
                 tags_changed = true;
             }
@@ -916,11 +895,15 @@ pub async fn get_image_tasks(
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
+    let member = glance_db::members::get_member(db.pool(), &image_id, &identity.project_id)
+        .await
+        .ok()
+        .map(|m| m.member);
     authorize(
         &state,
         &identity,
         "get_image",
-        &image_to_policy_target(&img, None),
+        &image_to_policy_target(&img, member),
     )?;
     let rows = list_tasks_by_image(db.pool(), &image_id).await?;
     let tasks: Vec<Value> = rows
@@ -1295,7 +1278,7 @@ pub async fn import_image(
                         if conv.virtual_size > 0 {
                             conv_patch.virtual_size = Some(conv.virtual_size as i64);
                         }
-                        let _ = db_update_image(db.pool(), &image_id, &conv_patch).await;
+                        db_update_image(db.pool(), &image_id, &conv_patch).await?;
                     }
                     Err(err) => {
                         let _ = set_image_status(db.pool(), &image_id, expected_from).await;
@@ -1365,7 +1348,7 @@ pub async fn import_image(
                 if !injected.to_apply.is_empty() {
                     let mut inject_patch = UpdateImage::default();
                     inject_patch.set_properties = injected.to_apply;
-                    let _ = db_update_image(db.pool(), &image_id, &inject_patch).await;
+                    db_update_image(db.pool(), &image_id, &inject_patch).await?;
                 }
             }
             res
@@ -1549,9 +1532,35 @@ pub async fn delete_image_from_store(
     authorize(
         &state,
         &identity,
+        "get_image_location",
+        &image_to_policy_target(&img, None),
+    )?;
+    authorize(
+        &state,
+        &identity,
         "delete_image_location",
         &image_to_policy_target(&img, None),
     )?;
+
+    if img.status != "active" {
+        return Err(ApiError::conflict(
+            "It's not allowed to remove image data from store if image status is not 'active'",
+        ));
+    }
+    if img.locations.len() <= 1 {
+        return Err(ApiError::forbidden(
+            "Cannot delete image data from the only store containing it. Consider deleting the image instead.",
+        ));
+    }
+    let has_store_loc = img
+        .locations
+        .iter()
+        .any(|loc| location_matches_store(loc.meta_data.as_deref(), &store_id));
+    if !has_store_loc {
+        return Err(ApiError::not_found(format!(
+            "Image {image_id} is not stored in store {store_id}."
+        )));
+    }
 
     let store = state.stores.get(&store_id)?;
     for loc in &img.locations {
@@ -1588,7 +1597,7 @@ pub async fn get_locations(
     authorize(
         &state,
         &identity,
-        "get_image_location",
+        "fetch_image_location",
         &image_to_policy_target(&img, None),
     )?;
 
@@ -1604,7 +1613,6 @@ pub async fn get_locations(
             json!({
                 "url": l.value,
                 "metadata": meta,
-                "status": l.status,
             })
         })
         .collect();
@@ -1616,9 +1624,11 @@ pub struct AddLocationRequest {
     url: String,
     #[serde(default)]
     metadata: Value,
+    #[serde(default)]
+    validation_data: Option<Value>,
 }
 
-/// `POST /v2/images/{id}/locations` — register a new external location for an image.
+/// `POST /v2/images/{id}/locations` — register a new external location for an image (`202 Accepted`).
 pub async fn post_location(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1628,12 +1638,39 @@ pub async fn post_location(
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
+    if img.status != "queued" {
+        return Err(ApiError::conflict(format!(
+            "It's not allowed to add locations if image status is {}.",
+            img.status
+        )));
+    }
     authorize(
         &state,
         &identity,
-        "set_image_location",
+        "add_image_location",
         &image_to_policy_target(&img, None),
     )?;
+    let is_service = identity
+        .roles
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case("service"));
+    let lower_url = req.url.to_ascii_lowercase();
+    let is_http = lower_url.starts_with("http://") || lower_url.starts_with("https://");
+    if !is_service && !is_http {
+        return Err(ApiError::forbidden(
+            "http store must be enabled to use location API by normal user.",
+        ));
+    }
+    if is_http {
+        let http = HttpStore::new("add-location")?;
+        http.validate_http_uri(&req.url)?;
+    }
+    if let Some(vd) = &req.validation_data
+        && !vd.is_null()
+        && !vd.is_object()
+    {
+        return Err(ApiError::bad_request("validation_data must be an object"));
+    }
     enforce_quota(
         img.locations.len() + 1,
         state.config.image_location_quota,
@@ -1652,16 +1689,15 @@ pub async fn post_location(
     .await?;
 
     Ok((
-        StatusCode::OK,
+        StatusCode::ACCEPTED,
         Json(json!({
             "url": loc.value,
             "metadata": req.metadata,
-            "status": loc.status,
         })),
     ))
 }
 
-/// `POST /v2/images/{id}/actions/deactivate` — admin-only image deactivation.
+/// `POST /v2/images/{id}/actions/deactivate` — deactivate image (`400` on invalid transition).
 pub async fn deactivate_image(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1677,7 +1713,7 @@ pub async fn deactivate_image(
         &image_to_policy_target(&img, None),
     )?;
     if img.status != "active" && img.status != "deactivated" {
-        return Err(ApiError::forbidden(format!(
+        return Err(ApiError::bad_request(format!(
             "Not allowed to deactivate image in status '{}'",
             img.status
         )));
@@ -1686,7 +1722,7 @@ pub async fn deactivate_image(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v2/images/{id}/actions/reactivate` — admin-only image reactivation.
+/// `POST /v2/images/{id}/actions/reactivate` — reactivate image (`400` on invalid transition).
 pub async fn reactivate_image(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1702,7 +1738,7 @@ pub async fn reactivate_image(
         &image_to_policy_target(&img, None),
     )?;
     if img.status != "deactivated" && img.status != "active" {
-        return Err(ApiError::forbidden(format!(
+        return Err(ApiError::bad_request(format!(
             "Not allowed to reactivate image in status '{}'",
             img.status
         )));

@@ -140,15 +140,18 @@ fn member_and_reader_boundaries_are_enforced() {
     assert!(enforcer.is_allowed("modify_member", &other_member, &owned_private));
     assert!(enforcer.is_allowed("get_image", &other_member, &owned_private));
 
-    // Reader can read owned private image, public image, and metadefs
+    // Reader can read owned private image and metadefs; download_image requires member per glance/policies/image.py:121
     assert!(enforcer.is_allowed("get_image", &reader, &owned_private));
-    assert!(enforcer.is_allowed("download_image", &reader, &public_other));
+    assert!(!enforcer.is_allowed("download_image", &reader, &public_other));
+    assert!(enforcer.is_allowed("download_image", &owner_member, &public_other));
     assert!(enforcer.is_allowed("get_metadef_namespaces", &reader, &PolicyTarget::default()));
 
     // Reader cannot mutate images or perform admin-only actions
     assert!(!enforcer.is_allowed("add_image", &reader, &owned_private));
     assert!(!enforcer.is_allowed("publicize_image", &owner_member, &owned_private));
-    assert!(!enforcer.is_allowed("deactivate", &owner_member, &owned_private));
+    // Upstream glance/policies/image.py: deactivate allows ADMIN_OR_PROJECT_MEMBER
+    assert!(enforcer.is_allowed("deactivate", &owner_member, &owned_private));
+    assert!(!enforcer.is_allowed("deactivate", &reader, &owned_private));
     assert!(!enforcer.is_allowed("manage_image_cache", &owner_member, &owned_private));
     assert!(!enforcer.is_allowed("stores_info_detail", &reader, &PolicyTarget::default()));
     assert!(!enforcer.is_allowed("add_metadef_namespace", &owner_member, &PolicyTarget::default()));
@@ -225,15 +228,17 @@ fn rbac_role_and_scope_edge_cases_are_strictly_enforced() {
         is_public: false,
     };
 
-    // is_admin: flag-only, role-only, and service role all pass admin-only rules
+    // is_admin: flag-only and role-only admin pass admin-only rules; role:service is NOT admin (service_api only)
     assert!(enforcer.is_allowed("deactivate", &flag_only_admin, &private_shared));
     assert!(enforcer.is_allowed("deactivate", &role_only_admin, &private_shared));
-    assert!(enforcer.is_allowed("deactivate", &service_ctx, &private_shared));
+    assert!(!enforcer.is_allowed("deactivate", &service_ctx, &private_shared));
+    assert!(enforcer.is_allowed("fetch_image_location", &service_ctx, &private_shared));
+    assert!(!enforcer.is_allowed("fetch_image_location", &reader_owner, &private_shared));
     assert!(!enforcer.is_allowed("deactivate", &reader_owner, &private_shared));
 
-    // get_images & metadef reads require admin or reader role
+    // get_images & metadef reads require admin or reader role (not bare service role)
     assert!(enforcer.is_allowed("get_images", &reader_owner, &PolicyTarget::default()));
-    assert!(enforcer.is_allowed("get_images", &service_ctx, &PolicyTarget::default()));
+    assert!(!enforcer.is_allowed("get_images", &service_ctx, &PolicyTarget::default()));
     assert!(!enforcer.is_allowed("get_images", &no_role_owner, &PolicyTarget::default()));
     assert!(!enforcer.is_allowed("get_metadef_namespaces", &no_role_owner, &PolicyTarget::default()));
 
@@ -252,9 +257,9 @@ fn rbac_role_and_scope_edge_cases_are_strictly_enforced() {
     assert!(!enforcer.is_allowed("delete_member", &reader_owner, &private_shared));
     assert!(!enforcer.is_allowed("add_member", &member_other, &private_shared));
 
-    // get_members requires reader role AND owner
+    // get_members allows reader role AND (owner OR shared target_member) per glance/policies/image.py
     assert!(enforcer.is_allowed("get_members", &reader_owner, &private_shared));
-    assert!(!enforcer.is_allowed("get_members", &reader_target, &private_shared));
+    assert!(enforcer.is_allowed("get_members", &reader_target, &private_shared));
     assert!(!enforcer.is_allowed("get_members", &reader_other, &private_shared));
     assert!(!enforcer.is_allowed("get_members", &no_role_owner, &private_shared));
 
