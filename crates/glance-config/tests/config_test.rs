@@ -471,3 +471,86 @@ fn parses_and_validates_p1_options_from_ini_and_env() {
     bad_conv.image_conversion_output_format = Some("iso".to_string());
     assert!(matches!(bad_conv.validate(), Err(ConfigError::Validation(_))));
 }
+
+#[test]
+fn parses_wakeup_time_and_import_plugin_options() {
+    let ini = r#"
+        [DEFAULT]
+        wakeup_time = 45
+
+        [image_import_opts]
+        image_import_plugins = ['image_decompression', "inject_image_metadata"]
+
+        [inject_metadata_properties]
+        ignore_user_roles = [admin, service]
+        inject = hw_disk_bus:scsi, os_type = linux, "team":"infra"
+    "#;
+
+    let cfg = GlanceConfig::from_str_ini(ini).expect("valid plugin ini");
+    assert_eq!(cfg.wakeup_time, 45);
+    assert_eq!(
+        cfg.image_import_plugins,
+        vec!["image_decompression", "inject_image_metadata"]
+    );
+    assert_eq!(cfg.inject_metadata_ignore_roles, vec!["admin", "service"]);
+    assert_eq!(
+        cfg.inject_metadata_properties
+            .get("hw_disk_bus")
+            .map(String::as_str),
+        Some("scsi")
+    );
+    assert_eq!(
+        cfg.inject_metadata_properties
+            .get("os_type")
+            .map(String::as_str),
+        Some("linux")
+    );
+    assert_eq!(
+        cfg.inject_metadata_properties
+            .get("team")
+            .map(String::as_str),
+        Some("infra")
+    );
+
+    // Default values match upstream
+    let def = GlanceConfig::default();
+    assert_eq!(def.wakeup_time, 300);
+    assert!(def.image_import_plugins.is_empty());
+    assert_eq!(def.inject_metadata_ignore_roles, vec!["admin"]);
+    assert!(def.inject_metadata_properties.is_empty());
+
+    // Env overrides
+    let mut env = std::collections::HashMap::new();
+    env.insert("GLANCE_WAKEUP_TIME", "12");
+    env.insert("GLANCE_IMAGE_IMPORT_PLUGINS", "[image_decompression]");
+    env.insert("GLANCE_INJECT_METADATA_IGNORE_ROLES", "admin,ops");
+    env.insert("GLANCE_INJECT_METADATA_PROPERTIES", "k1:v1,k2:v2");
+
+    let mut env_cfg = GlanceConfig::default();
+    env_cfg
+        .apply_env_with(|k| env.get(k).map(|v| (*v).to_string()))
+        .expect("env overrides should parse");
+    assert_eq!(env_cfg.wakeup_time, 12);
+    assert_eq!(env_cfg.image_import_plugins, vec!["image_decompression"]);
+    assert_eq!(env_cfg.inject_metadata_ignore_roles, vec!["admin", "ops"]);
+    assert_eq!(
+        env_cfg.inject_metadata_properties.get("k1").map(String::as_str),
+        Some("v1")
+    );
+    assert_eq!(
+        env_cfg.inject_metadata_properties.get("k2").map(String::as_str),
+        Some("v2")
+    );
+
+    // Invalid dict entry fails loudly
+    let bad = "[inject_metadata_properties]\ninject = missing_separator\n";
+    assert!(matches!(
+        GlanceConfig::from_str_ini(bad),
+        Err(ConfigError::Parse(_))
+    ));
+    let empty_key = "[inject_metadata_properties]\ninject = :value\n";
+    assert!(matches!(
+        GlanceConfig::from_str_ini(empty_key),
+        Err(ConfigError::Parse(_))
+    ));
+}

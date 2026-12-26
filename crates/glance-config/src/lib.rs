@@ -44,6 +44,8 @@ pub const DEFAULT_NOTIFICATION_TOPIC: &str = "notifications";
 pub const DEFAULT_PROPERTY_PROTECTION_RULE_FORMAT: &str = "roles";
 /// Default scrubber pool size.
 pub const DEFAULT_SCRUB_POOL_SIZE: usize = 1;
+/// Default scrubber daemon wake-up interval in seconds.
+pub const DEFAULT_WAKEUP_TIME: u64 = 300;
 /// Default image property quota.
 pub const DEFAULT_IMAGE_PROPERTY_QUOTA: i64 = 128;
 /// Default image tag quota.
@@ -190,6 +192,8 @@ pub struct GlanceConfig {
     pub scrub_time: u64,
     /// Maximum concurrent scrub operations.
     pub scrub_pool_size: usize,
+    /// Interval in seconds between scrubber daemon passes.
+    pub wakeup_time: u64,
     /// Maximum custom properties per image (negative = unlimited).
     pub image_property_quota: i64,
     /// Maximum tags per image (negative = unlimited).
@@ -200,6 +204,12 @@ pub struct GlanceConfig {
     pub image_member_quota: i64,
     /// Optional target disk format for `image_conversion` plugin (`raw`, `qcow2`, `vmdk`).
     pub image_conversion_output_format: Option<String>,
+    /// Enabled interoperable import plugins (`[image_import_opts] image_import_plugins`).
+    pub image_import_plugins: Vec<String>,
+    /// Roles ignored by the `inject_image_metadata` plugin (`[inject_metadata_properties] ignore_user_roles`).
+    pub inject_metadata_ignore_roles: Vec<String>,
+    /// Properties injected by `inject_image_metadata` (`[inject_metadata_properties] inject`).
+    pub inject_metadata_properties: BTreeMap<String, String>,
     /// Optional explicit per-region Glance endpoint map for `glance-download` import.
     pub glance_region_endpoints: BTreeMap<String, String>,
     /// Whether `glance-download` permits private/loopback HTTP targets.
@@ -251,11 +261,15 @@ impl Default for GlanceConfig {
             delayed_delete: false,
             scrub_time: 0,
             scrub_pool_size: DEFAULT_SCRUB_POOL_SIZE,
+            wakeup_time: DEFAULT_WAKEUP_TIME,
             image_property_quota: DEFAULT_IMAGE_PROPERTY_QUOTA,
             image_tag_quota: DEFAULT_IMAGE_TAG_QUOTA,
             image_location_quota: DEFAULT_IMAGE_LOCATION_QUOTA,
             image_member_quota: DEFAULT_IMAGE_MEMBER_QUOTA,
             image_conversion_output_format: None,
+            image_import_plugins: Vec::new(),
+            inject_metadata_ignore_roles: vec!["admin".to_string()],
+            inject_metadata_properties: BTreeMap::new(),
             glance_region_endpoints: BTreeMap::new(),
             glance_download_allow_private_ips: false,
         }
@@ -333,6 +347,9 @@ impl GlanceConfig {
         if let Some(v) = get_last(&sections, "default", "scrub_pool_size") {
             cfg.scrub_pool_size = parse_u64(&v, "DEFAULT.scrub_pool_size")? as usize;
         }
+        if let Some(v) = get_last(&sections, "default", "wakeup_time") {
+            cfg.wakeup_time = parse_u64(&v, "DEFAULT.wakeup_time")?;
+        }
         if let Some(v) = get_last(&sections, "default", "image_property_quota") {
             cfg.image_property_quota = parse_i64(&v, "DEFAULT.image_property_quota")?;
         }
@@ -380,6 +397,21 @@ impl GlanceConfig {
         if let Some(v) = get_last(&sections, "image_conversion", "output_format") {
             cfg.image_conversion_output_format =
                 non_empty_opt(v).map(|s| s.to_ascii_lowercase());
+        }
+
+        // [image_import_opts]
+        if let Some(values) = get_all(&sections, "image_import_opts", "image_import_plugins") {
+            cfg.image_import_plugins = parse_plugin_list(values);
+        }
+
+        // [inject_metadata_properties]
+        if let Some(values) =
+            get_all(&sections, "inject_metadata_properties", "ignore_user_roles")
+        {
+            cfg.inject_metadata_ignore_roles = parse_plugin_list(values);
+        }
+        if let Some(values) = get_all(&sections, "inject_metadata_properties", "inject") {
+            cfg.inject_metadata_properties = parse_dict_opt(values)?;
         }
 
         // [glance_download]
@@ -620,6 +652,18 @@ impl GlanceConfig {
         }
         if let Some(v) = lookup("GLANCE_SCRUB_POOL_SIZE") {
             self.scrub_pool_size = parse_u64(&v, "GLANCE_SCRUB_POOL_SIZE")? as usize;
+        }
+        if let Some(v) = lookup("GLANCE_WAKEUP_TIME") {
+            self.wakeup_time = parse_u64(&v, "GLANCE_WAKEUP_TIME")?;
+        }
+        if let Some(v) = lookup("GLANCE_IMAGE_IMPORT_PLUGINS") {
+            self.image_import_plugins = parse_plugin_list(&[v]);
+        }
+        if let Some(v) = lookup("GLANCE_INJECT_METADATA_IGNORE_ROLES") {
+            self.inject_metadata_ignore_roles = parse_plugin_list(&[v]);
+        }
+        if let Some(v) = lookup("GLANCE_INJECT_METADATA_PROPERTIES") {
+            self.inject_metadata_properties = parse_dict_opt(&[v])?;
         }
         if let Some(v) = lookup("GLANCE_IMAGE_PROPERTY_QUOTA") {
             self.image_property_quota = parse_i64(&v, "GLANCE_IMAGE_PROPERTY_QUOTA")?;
@@ -882,6 +926,55 @@ fn split_multi_values(values: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Parse an oslo.config `ListOpt` with optional outer `[...]` brackets and per-item quotes.
+fn parse_plugin_list(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in values {
+        let mut inner = entry.trim();
+        if let Some(stripped) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            inner = stripped;
+        }
+        for item in inner.split(',') {
+            let cleaned = strip_quotes(item.trim()).trim();
+            if !cleaned.is_empty() {
+                out.push(cleaned.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Parse an oslo.config `DictOpt` (`k1:v1, k2:v2` or `k1=v1, k2=v2`).
+fn parse_dict_opt(values: &[String]) -> Result<BTreeMap<String, String>, ConfigError> {
+    let mut out = BTreeMap::new();
+    for entry in values {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for item in trimmed.split(',') {
+            let pair = item.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let sep = pair.find(':').or_else(|| pair.find('=')).ok_or_else(|| {
+                ConfigError::Parse(format!(
+                    "invalid inject_metadata_properties.inject entry '{pair}', expected 'key:value'"
+                ))
+            })?;
+            let key = strip_quotes(pair[..sep].trim()).trim();
+            let val = strip_quotes(pair[sep + 1..].trim()).trim();
+            if key.is_empty() {
+                return Err(ConfigError::Parse(format!(
+                    "empty key in inject_metadata_properties.inject entry '{pair}'"
+                )));
+            }
+            out.insert(key.to_string(), val.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn parse_enabled_backends(value: &str) -> Result<Vec<(String, String)>, ConfigError> {
