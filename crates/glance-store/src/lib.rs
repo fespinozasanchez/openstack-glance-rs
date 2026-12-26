@@ -742,7 +742,10 @@ pub fn validate_http_uri_ssrf(uri: &str, allow_private: bool) -> Result<reqwest:
     let host = url
         .host_str()
         .ok_or_else(|| StoreError::Invalid(format!("HTTP URI '{uri}' is missing host")))?;
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_lower == "metadata.google.internal" || host_lower == "metadata" {
         return Err(StoreError::Invalid(format!(
             "SSRF guard rejected metadata host '{host}'"

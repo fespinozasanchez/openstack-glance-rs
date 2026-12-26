@@ -686,18 +686,54 @@ async fn require_endpoint_rejects_whitespace_and_http_store_handles_statuses() {
 
 #[test]
 fn compute_hashes_and_streaming_hasher_compute_real_sha1() {
-    // Known FIPS 180-4 SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
-    let (_md5, algo, hash) = compute_hashes(b"abc", "sha1");
-    assert_eq!(algo, "sha1");
-    assert_eq!(hash, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    // Known FIPS 180-4 SHA-1 vectors
+    let vectors: &[(&[u8], &str)] = &[
+        (b"", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+        (b"abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        ),
+    ];
+    for (input, expected) in vectors {
+        let (_md5, algo, hash) = compute_hashes(input, "sha1");
+        assert_eq!(algo, "sha1");
+        assert_eq!(hash, *expected);
+        assert_eq!(hash.len(), 40);
 
-    let mut sh = StreamingHasher::new("SHA1");
-    sh.update(b"a");
-    sh.update(b"bc");
-    let (sz, _smd5, salgo, shash) = sh.finalize();
-    assert_eq!(sz, 3);
-    assert_eq!(salgo, "sha1");
-    assert_eq!(shash, "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let mut sh = StreamingHasher::new("SHA1");
+        let mid = input.len() / 2;
+        sh.update(&input[..mid]);
+        sh.update(&input[mid..]);
+        let (sz, _smd5, salgo, shash) = sh.finalize();
+        assert_eq!(sz, input.len() as u64);
+        assert_eq!(salgo, "sha1");
+        assert_eq!(shash, *expected);
+    }
+
+    // Empty vector for md5, sha256, sha384, sha512 as well
+    let (md5_e, algo_md5, h_md5) = compute_hashes(b"", "md5");
+    assert_eq!(algo_md5, "md5");
+    assert_eq!(md5_e, "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(h_md5, md5_e);
+    let (_, algo_256, h_256) = compute_hashes(b"", "sha256");
+    assert_eq!(algo_256, "sha256");
+    assert_eq!(
+        h_256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let (_, algo_384, h_384) = compute_hashes(b"", "sha384");
+    assert_eq!(algo_384, "sha384");
+    assert_eq!(
+        h_384,
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    );
+    let (_, algo_512, h_512) = compute_hashes(b"", "sha512");
+    assert_eq!(algo_512, "sha512");
+    assert_eq!(
+        h_512,
+        "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    );
 }
 
 #[test]
@@ -705,35 +741,250 @@ fn http_ssrf_guard_blocks_metadata_loopback_private_and_bad_schemes() {
     use glance_store::validate_http_uri_ssrf;
 
     let rfc1918_c = format!("http://{}.{}.10.2/img", 192, 168);
+    let rfc1918_c_v6 = format!("http://[::ffff:{}.{}.1.1]/img", 192, 168);
     for bad in [
+        // Loopback (including FQDN trailing dot)
         "http://127.0.0.1/img",
+        "http://127.255.255.254/img",
         "http://localhost/img",
+        "http://localhost./img",
+        "http://LOCALHOST/img",
         "http://sub.localhost/img",
-        "http://169.254.169.254/latest/meta-data/",
-        "http://metadata.google.internal/computeMetadata/v1/",
-        "http://10.0.0.5/img",
-        rfc1918_c.as_str(),
-        "http://172.16.0.1/img",
+        "http://sub.localhost./img",
         "http://[::1]/img",
+        // Link-local / cloud metadata (including FQDN trailing dot)
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.0.1/img",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.google.internal./computeMetadata/v1/",
+        "http://metadata/computeMetadata/v1/",
+        "http://metadata./computeMetadata/v1/",
+        "http://[fe80::1]/img",
+        "http://[febf::1]/img",
+        // Unspecified & multicast
+        "http://0.0.0.0/img",
+        "http://224.0.0.1/img",
+        "http://239.255.255.250/img",
+        "http://[::]/img",
+        "http://[ff02::1]/img",
+        // RFC1918 & CGNAT RFC6598 & IPv6 ULA
+        "http://10.0.0.5/img",
+        "http://172.16.0.1/img",
+        "http://172.31.255.254/img",
+        rfc1918_c.as_str(),
+        "http://100.64.0.1/img",
+        "http://100.127.255.254/img",
+        "http://[fc00::1]/img",
+        "http://[fd12:3456::1]/img",
+        // IPv4-mapped IPv6
         "http://[::ffff:127.0.0.1]/img",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:10.0.0.1]/img",
+        "http://[::ffff:172.16.0.1]/img",
+        "http://[::ffff:100.64.0.1]/img",
+        rfc1918_c_v6.as_str(),
+        // Obfuscated hex / decimal / octal IPs
         "http://0x7f000001/img",
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://2130706433/img",
+        "http://2852039166/latest/meta-data/",
+        "http://0177.0.0.1/img",
+        // Non-http(s) schemes & invalid URIs
         "file:///etc/passwd",
         "ftp://example.invalid/img",
+        "gopher://127.0.0.1:6379/",
+        "data:text/plain,hello",
+        "not-a-uri",
     ] {
         assert!(
             matches!(validate_http_uri_ssrf(bad, false), Err(StoreError::Invalid(_))),
-            "expected SSRF guard to block {bad}"
+            "expected SSRF guard (allow_private=false) to block {bad}"
         );
     }
 
-    // Public URLs are allowed
-    assert!(validate_http_uri_ssrf("https://images.example.org/ubuntu.img", false).is_ok());
-    // Explicit allow_private permits loopback/RFC1918 but still blocks metadata
-    assert!(validate_http_uri_ssrf("http://127.0.0.1:9999/img", true).is_ok());
+    // Public URLs and near-boundary octets must be allowed
+    for allowed in [
+        "https://images.example.org/ubuntu.img",
+        "http://8.8.8.8/img",
+        "http://169.100.1.1/img",
+        "http://8.254.1.1/img",
+        "http://100.63.255.254/img",
+        "http://100.128.0.1/img",
+        "http://101.64.0.1/img",
+        "http://[::ffff:8.8.8.8]/img",
+        "http://[2001:4860:4860::8888]/img",
+    ] {
+        assert!(
+            validate_http_uri_ssrf(allowed, false).is_ok(),
+            "expected SSRF guard (allow_private=false) to allow {allowed}"
+        );
+    }
+
+    // Explicit allow_private=true permits loopback, RFC1918, CGNAT, and IPv6 ULA
+    let rfc1918_priv = format!("http://{}.{}.1.10/img", 192, 168);
+    for allowed_priv in [
+        "http://127.0.0.1:9999/img",
+        "http://localhost:9999/img",
+        "http://10.0.0.5/img",
+        "http://172.16.0.1/img",
+        rfc1918_priv.as_str(),
+        "http://100.64.0.1/img",
+        "http://[::1]:8080/img",
+        "http://[fc00::1]/img",
+        "http://[fd00::1]/img",
+        "http://[::ffff:127.0.0.1]/img",
+    ] {
+        assert!(
+            validate_http_uri_ssrf(allowed_priv, true).is_ok(),
+            "expected SSRF guard (allow_private=true) to allow {allowed_priv}"
+        );
+    }
+
+    // allow_private=true MUST STILL block metadata, link-local, unspecified, and multicast
+    for still_blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.1.1/img",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata/computeMetadata/v1/",
+        "http://0.0.0.0/img",
+        "http://224.0.0.1/img",
+        "http://[::]/img",
+        "http://[fe80::1]/img",
+        "http://[ff02::1]/img",
+        "http://[::ffff:169.254.169.254]/img",
+        "http://[::ffff:0.0.0.0]/img",
+    ] {
+        assert!(
+            matches!(validate_http_uri_ssrf(still_blocked, true), Err(StoreError::Invalid(_))),
+            "expected SSRF guard (allow_private=true) to still block {still_blocked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_store_enforces_redirect_limit_and_ssrf_on_redirects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let resp = if let Some(rest) = path.strip_prefix("/r/") {
+                let hops: usize = rest.parse().unwrap_or(0);
+                if hops == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: /r/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        hops - 1
+                    )
+                }
+            } else if path == "/to-meta" {
+                "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else if path == "/no-loc" {
+                "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = HttpStore::new_with_options("http-redir", true).unwrap();
+    // Exactly 5 redirects MUST succeed (boundary of `redirects > 5`)
+    assert_eq!(
+        http.get(&format!("http://{addr}/r/5")).await.unwrap(),
+        Bytes::from_static(b"done")
+    );
+    // 6 redirects MUST fail with StoreError::Invalid
     assert!(matches!(
-        validate_http_uri_ssrf("http://169.254.169.254/latest/meta-data/", true),
+        http.get(&format!("http://{addr}/r/6")).await,
         Err(StoreError::Invalid(_))
     ));
+    // Redirect to metadata IP MUST be blocked even with allow_private=true
+    assert!(matches!(
+        http.get(&format!("http://{addr}/to-meta")).await,
+        Err(StoreError::Invalid(_))
+    ));
+    // Redirect without Location header MUST fail with StoreError::Io
+    assert!(matches!(
+        http.get(&format!("http://{addr}/no-loc")).await,
+        Err(StoreError::Io(_))
+    ));
+    srv.abort();
+}
+
+struct MultiChunkStore {
+    chunks: Vec<Bytes>,
+    fail_after: Option<usize>,
+}
+
+#[async_trait::async_trait]
+impl ImageStore for MultiChunkStore {
+    fn name(&self) -> &str {
+        "multi"
+    }
+    fn store_type(&self) -> &str {
+        "multi"
+    }
+    async fn put(
+        &self,
+        _image_id: &str,
+        _data: Bytes,
+        _hash_algo: &str,
+    ) -> Result<glance_store::StoredObject, StoreError> {
+        Err(StoreError::Unsupported("ro".into()))
+    }
+    async fn get(&self, _uri: &str) -> Result<Bytes, StoreError> {
+        Err(StoreError::Unsupported("stream only".into()))
+    }
+    async fn delete(&self, _uri: &str) -> Result<(), StoreError> {
+        Err(StoreError::Unsupported("ro".into()))
+    }
+    async fn get_size(&self, _uri: &str) -> Result<u64, StoreError> {
+        Ok(self.chunks.iter().map(|c| c.len() as u64).sum())
+    }
+    async fn get_stream(
+        &self,
+        _uri: &str,
+    ) -> Result<(tokio::sync::mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError>
+    {
+        let total: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
+        let chunks = self.chunks.clone();
+        let fail_after = self.fail_after;
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            for (i, c) in chunks.into_iter().enumerate() {
+                if fail_after == Some(i) {
+                    let _ = tx.send(Err(StoreError::Io("boom".into()))).await;
+                    return;
+                }
+                if tx.send(Ok(c)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok((rx, Some(total)))
+    }
+}
+
+async fn collect_stream(
+    mut rx: tokio::sync::mpsc::Receiver<Result<Bytes, StoreError>>,
+) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    while let Some(item) = rx.recv().await {
+        out.extend_from_slice(&item?);
+    }
+    Ok(out)
 }
 
 #[tokio::test]
@@ -746,25 +997,87 @@ async fn file_and_memory_stores_support_get_range_stream() {
         .await
         .unwrap();
 
-    let (mut rx, len) = file_store.get_range_stream(&obj.uri, 4, Some(6)).await.unwrap();
+    // FileStore: offset > 0 with length
+    let (rx, len) = file_store.get_range_stream(&obj.uri, 4, Some(6)).await.unwrap();
     assert_eq!(len, Some(6));
-    let mut out = Vec::new();
-    while let Some(c) = rx.recv().await {
-        out.extend_from_slice(&c.unwrap());
-    }
-    assert_eq!(out, b"456789");
+    assert_eq!(collect_stream(rx).await.unwrap(), b"456789");
+
+    // FileStore: offset == 0 with length
+    let (rx0, len0) = file_store.get_range_stream(&obj.uri, 0, Some(3)).await.unwrap();
+    assert_eq!(len0, Some(3));
+    assert_eq!(collect_stream(rx0).await.unwrap(), b"012");
+
+    // FileStore: open-ended range (length = None)
+    let (rx_tail, len_tail) = file_store.get_range_stream(&obj.uri, 12, None).await.unwrap();
+    assert_eq!(len_tail, Some(4));
+    assert_eq!(collect_stream(rx_tail).await.unwrap(), b"cdef");
+
+    // FileStore: zero-length range
+    let (rx_zero, len_zero) = file_store.get_range_stream(&obj.uri, 4, Some(0)).await.unwrap();
+    assert_eq!(len_zero, Some(0));
+    assert_eq!(collect_stream(rx_zero).await.unwrap(), b"");
+
+    // FileStore: length exceeding EOF clamps cleanly
+    let (rx_clamp, len_clamp) = file_store.get_range_stream(&obj.uri, 13, Some(50)).await.unwrap();
+    assert_eq!(len_clamp, Some(3));
+    assert_eq!(collect_stream(rx_clamp).await.unwrap(), b"def");
+
+    // FileStore: missing URI returns NotFound
+    assert!(matches!(
+        file_store
+            .get_range_stream(&file_store.uri_for("missing"), 0, Some(4))
+            .await,
+        Err(StoreError::NotFound(_))
+    ));
     let _ = tokio::fs::remove_dir_all(&dir).await;
 
+    // MemoryStore (uses default ImageStore::get_range_stream)
     let mem_store = MemoryStore::new("mem");
     let mobj = mem_store
         .put("m1", Bytes::from_static(b"0123456789abcdef"), "sha256")
         .await
         .unwrap();
-    let (mut mrx, mlen) = mem_store.get_range_stream(&mobj.uri, 10, Some(4)).await.unwrap();
+    let (mrx, mlen) = mem_store.get_range_stream(&mobj.uri, 10, Some(4)).await.unwrap();
     assert_eq!(mlen, Some(4));
-    let mut mout = Vec::new();
-    while let Some(c) = mrx.recv().await {
-        mout.extend_from_slice(&c.unwrap());
-    }
-    assert_eq!(mout, b"abcd");
+    assert_eq!(collect_stream(mrx).await.unwrap(), b"abcd");
+
+    let (mrx0, mlen0) = mem_store.get_range_stream(&mobj.uri, 0, Some(4)).await.unwrap();
+    assert_eq!(mlen0, Some(4));
+    assert_eq!(collect_stream(mrx0).await.unwrap(), b"0123");
+
+    let (mrx_tail, mlen_tail) = mem_store.get_range_stream(&mobj.uri, 12, None).await.unwrap();
+    assert_eq!(mlen_tail, Some(4));
+    assert_eq!(collect_stream(mrx_tail).await.unwrap(), b"cdef");
+
+    // Default get_range_stream across multiple chunks (kills to_skip -=, rem -=, remaining == Some(0))
+    let multi = MultiChunkStore {
+        chunks: vec![
+            Bytes::from_static(b"0123"),
+            Bytes::from_static(b"4567"),
+            Bytes::from_static(b"89ab"),
+            Bytes::from_static(b"cdef"),
+        ],
+        fail_after: None,
+    };
+    let (crx, clen) = multi.get_range_stream("multi://x", 6, Some(5)).await.unwrap();
+    assert_eq!(clen, Some(5));
+    assert_eq!(collect_stream(crx).await.unwrap(), b"6789a");
+
+    // Exact skip of two chunks + zero length stops immediately
+    let (crx_z, clen_z) = multi.get_range_stream("multi://x", 8, Some(0)).await.unwrap();
+    assert_eq!(clen_z, Some(0));
+    assert_eq!(collect_stream(crx_z).await.unwrap(), b"");
+
+    // Stream starting at 0 spanning multiple chunks
+    let (crx_s, clen_s) = multi.get_range_stream("multi://x", 0, Some(6)).await.unwrap();
+    assert_eq!(clen_s, Some(6));
+    assert_eq!(collect_stream(crx_s).await.unwrap(), b"012345");
+
+    // Multi-chunk error propagation
+    let failing = MultiChunkStore {
+        chunks: vec![Bytes::from_static(b"0123"), Bytes::from_static(b"4567")],
+        fail_after: Some(1),
+    };
+    let (frx, _) = failing.get_range_stream("multi://x", 0, Some(8)).await.unwrap();
+    assert!(matches!(collect_stream(frx).await, Err(StoreError::Io(_))));
 }
