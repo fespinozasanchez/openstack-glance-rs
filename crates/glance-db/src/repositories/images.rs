@@ -576,3 +576,163 @@ pub async fn get_usage_bytes(pool: &MySqlPool, owner: Option<&str>) -> Result<i6
     };
     Ok(total)
 }
+
+/// Mark an image and its active locations as `pending_delete` for delayed scrubbing.
+pub async fn mark_image_pending_delete(pool: &MySqlPool, image_id: &str) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    let mut tx = pool.begin().await?;
+
+    let res = sqlx::query(
+        "UPDATE images SET status = 'pending_delete', deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::NotFound(format!("image '{image_id}'")));
+    }
+
+    sqlx::query(
+        "UPDATE image_locations SET status = 'pending_delete', updated_at = ? \
+         WHERE image_id = ? AND deleted = 0",
+    )
+    .bind(now)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Fetch `pending_delete` images eligible for scrubbing (older than `scrub_time_secs`),
+/// hydrated with their `pending_delete` locations.
+pub async fn list_pending_delete_images(
+    pool: &MySqlPool,
+    scrub_time_secs: u64,
+    limit: i64,
+) -> Result<Vec<(ImageRow, Vec<LocationView>)>, DbError> {
+    let cutoff = Utc::now().naive_utc() - chrono::Duration::seconds(scrub_time_secs as i64);
+    let rows: Vec<ImageRow> = sqlx::query_as(
+        "SELECT id, name, size, status, created_at, updated_at, deleted_at, deleted, \
+         disk_format, container_format, checksum, owner, min_disk, min_ram, protected, \
+         virtual_size, visibility, os_hidden, os_hash_algo, os_hash_value \
+         FROM images WHERE status = 'pending_delete' AND deleted_at IS NOT NULL AND deleted_at <= ? \
+         ORDER BY deleted_at ASC LIMIT ?",
+    )
+    .bind(cutoff)
+    .bind(limit.max(1))
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let locs: Vec<LocationView> = sqlx::query_as(
+            "SELECT id, image_id, value, created_at, updated_at, deleted_at, deleted, meta_data, status \
+             FROM image_locations WHERE image_id = ? AND status = 'pending_delete' ORDER BY id ASC",
+        )
+        .bind(&row.id)
+        .fetch_all(pool)
+        .await?;
+        out.push((row, locs));
+    }
+    Ok(out)
+}
+
+/// Mark a single scrubbed location row as `deleted`.
+pub async fn mark_location_scrubbed(
+    pool: &MySqlPool,
+    image_id: &str,
+    loc_id: i32,
+) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "UPDATE image_locations SET status = 'deleted', deleted = 1, deleted_at = ?, updated_at = ? \
+         WHERE id = ? AND image_id = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(loc_id)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Finalize a scrubbed image by transitioning `pending_delete` -> `deleted`.
+pub async fn mark_image_scrubbed(pool: &MySqlPool, image_id: &str) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    sqlx::query(
+        "UPDATE images SET status = 'deleted', deleted = 1, updated_at = ? \
+         WHERE id = ? AND status = 'pending_delete'",
+    )
+    .bind(now)
+    .bind(image_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Restore a `pending_delete` image and its `pending_delete` locations back to `active`.
+pub async fn restore_pending_delete_image(pool: &MySqlPool, image_id: &str) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    let mut tx = pool.begin().await?;
+
+    let res = sqlx::query(
+        "UPDATE images SET status = 'active', deleted = 0, deleted_at = NULL, updated_at = ? \
+         WHERE id = ? AND status = 'pending_delete'",
+    )
+    .bind(now)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(DbError::NotFound(format!(
+            "pending_delete image '{image_id}'"
+        )));
+    }
+
+    sqlx::query(
+        "UPDATE image_locations SET status = 'active', deleted = 0, deleted_at = NULL, updated_at = ? \
+         WHERE image_id = ? AND status = 'pending_delete'",
+    )
+    .bind(now)
+    .bind(image_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Check which expected Glance tables exist in the active MariaDB database schema.
+///
+/// Returns `(missing_tables, alembic_version)`.
+pub async fn check_schema_tables(pool: &MySqlPool) -> Result<(Vec<String>, Option<String>), DbError> {
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.TABLES WHERE table_schema = DATABASE()",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let missing: Vec<String> = crate::models::GLANCE_TABLES
+        .iter()
+        .filter(|expected| !existing.iter().any(|e| e.eq_ignore_ascii_case(expected)))
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let version: Option<String> = if existing.iter().any(|e| e.eq_ignore_ascii_case("alembic_version")) {
+        sqlx::query_scalar("SELECT version_num FROM alembic_version LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+    } else {
+        None
+    };
+
+    Ok((missing, version))
+}
