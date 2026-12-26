@@ -6,4 +6,5 @@ license.workspace = true
 description = "oslo.policy 2026.2 RBAC enforcer for glance-rs"
 
 [dependencies]
+serde_yaml.workspace = true
 thiserror.workspace = true

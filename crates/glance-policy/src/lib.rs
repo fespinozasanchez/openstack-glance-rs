@@ -1,9 +1,24 @@
 //! `oslo.policy` 2026.2 RBAC enforcer for Glance rules.
 //!
-//! Enforces fail-closed authorization: any unknown rule is rejected with
-//! [`PolicyError::UnknownRule`].
+//! Enforces fail-closed authorization: unknown rules return
+//! [`PolicyError::UnknownRule`], and indeterminate evaluations (negation cycles,
+//! depth exhaustion, malformed expressions, or unknown sub-rule references)
+//! evaluate to `None` in Kleene 3-valued logic and fail closed as
+//! [`PolicyError::Forbidden`].
+
+pub mod defaults;
+pub mod parser;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use thiserror::Error;
+
+pub use defaults::default_rules;
+pub use parser::{
+    PolicyAst, eval_ast_kleene, eval_expression_kleene, eval_rule_kleene, kleene_and, kleene_not,
+    kleene_or, parse_expression, tokenize,
+};
 
 /// Authenticated caller context evaluated against policy rules.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -33,7 +48,7 @@ pub struct PolicyTarget {
     pub is_public: bool,
 }
 
-/// Errors produced by [`PolicyEnforcer::enforce`].
+/// Errors produced by [`PolicyEnforcer`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyError {
     /// The caller is not authorized to perform the requested rule.
@@ -47,119 +62,93 @@ pub enum PolicyError {
     /// The requested rule is unknown (fail-closed behavior).
     #[error("unknown policy rule '{0}' (fail-closed)")]
     UnknownRule(String),
+    /// Failed to load or parse a `policy.yaml` file.
+    #[error("failed to load policy file: {0}")]
+    LoadError(String),
 }
 
-/// Stateless `oslo.policy` RBAC enforcer for Glance 2026.2.
-#[derive(Debug, Default, Clone)]
-pub struct PolicyEnforcer;
+/// `oslo.policy` RBAC enforcer for Glance `2026.2`.
+#[derive(Debug, Clone)]
+pub struct PolicyEnforcer {
+    rules: HashMap<String, String>,
+}
+
+impl Default for PolicyEnforcer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl PolicyEnforcer {
-    /// Create a new [`PolicyEnforcer`].
+    /// Create a new [`PolicyEnforcer`] loaded with Glance `2026.2` defaults.
     pub fn new() -> Self {
-        Self
+        Self {
+            rules: default_rules(),
+        }
+    }
+
+    /// Create a [`PolicyEnforcer`] from Glance defaults merged with overrides from a YAML string.
+    pub fn from_yaml(yaml: &str) -> Result<Self, PolicyError> {
+        let mut enforcer = Self::new();
+        let trimmed = yaml.trim();
+        if trimmed.is_empty() {
+            return Ok(enforcer);
+        }
+        let overrides: HashMap<String, String> =
+            serde_yaml::from_str(trimmed).map_err(|e| PolicyError::LoadError(e.to_string()))?;
+        enforcer.rules.extend(overrides);
+        Ok(enforcer)
+    }
+
+    /// Load a [`PolicyEnforcer`] from an optional `policy.yaml` file path.
+    ///
+    /// Returns default rules when `path` is `None`. When `path` is `Some`,
+    /// returns [`PolicyError::LoadError`] if the file cannot be read or parsed.
+    pub fn from_file(path: Option<&Path>) -> Result<Self, PolicyError> {
+        let Some(p) = path else {
+            return Ok(Self::new());
+        };
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| PolicyError::LoadError(format!("{}: {e}", p.display())))?;
+        Self::from_yaml(&raw)
+    }
+
+    /// Register or override a single named policy rule.
+    pub fn add_rule(&mut self, name: impl Into<String>, expr: impl Into<String>) {
+        self.rules.insert(name.into(), expr.into());
+    }
+
+    /// Return the expression currently bound to `rule`, if present.
+    pub fn rule(&self, rule: &str) -> Option<&str> {
+        self.rules.get(rule).map(String::as_str)
     }
 
     /// Enforce a named policy rule against `ctx` and `target`.
     ///
-    /// Unknown rules always fail closed with [`PolicyError::UnknownRule`].
+    /// Unknown rules fail closed with [`PolicyError::UnknownRule`].
+    /// Indeterminate Kleene results (cycles, depth limits, syntax errors,
+    /// unknown referenced rules) fail closed with [`PolicyError::Forbidden`].
     pub fn enforce(
         &self,
         rule: &str,
         ctx: &PolicyContext,
         target: &PolicyTarget,
     ) -> Result<(), PolicyError> {
-        let allowed = match rule {
-            // Admin-only image lifecycle and service operations
-            "publicize_image"
-            | "communitize_image"
-            | "deactivate"
-            | "reactivate"
-            | "copy_image"
-            | "tasks_api_access"
-            | "get_task"
-            | "get_tasks"
-            | "add_task"
-            | "manage_image_cache"
-            | "stores_info_detail"
-            // Admin-only metadef write operations
-            | "modify_metadef_namespace"
-            | "add_metadef_namespace"
-            | "remove_metadef_namespace"
-            | "modify_metadef_object"
-            | "add_metadef_object"
-            | "remove_metadef_object"
-            | "add_metadef_resource_type"
-            | "remove_metadef_resource_type"
-            | "modify_metadef_property"
-            | "add_metadef_property"
-            | "remove_metadef_property"
-            | "modify_metadef_tag"
-            | "add_metadef_tag"
-            | "remove_metadef_tag"
-            | "add_metadef_tags"
-            | "delete_metadef_tags" => is_admin(ctx),
+        if !self.rules.contains_key(rule) {
+            return Err(PolicyError::UnknownRule(rule.to_string()));
+        }
 
-            // Image creation: admin or project member (owner must match when specified)
-            "add_image" => {
-                is_admin(ctx)
-                    || (is_member(ctx)
-                        && (target.owner.is_none() || is_owner(ctx, target)))
-            }
-
-            // Image listing: admin or project reader
-            "get_images" => is_admin(ctx) || is_reader(ctx),
-
-            // Image read/download/location read: admin, or reader who owns it,
-            // or public/community visibility, or target member
-            "get_image" | "download_image" | "get_image_location" => {
-                is_admin(ctx)
-                    || (is_reader(ctx)
-                        && (is_owner(ctx, target)
-                            || is_public_or_community(target)
-                            || is_target_member(ctx, target)))
-            }
-
-            // Image mutating rules: admin or owner with member role
-            "delete_image"
-            | "modify_image"
-            | "upload_image"
-            | "delete_image_location"
-            | "set_image_location" => is_admin(ctx) || (is_member(ctx) && is_owner(ctx, target)),
-
-            // Image member rules
-            "add_member" | "delete_member" => {
-                is_admin(ctx) || (is_member(ctx) && is_owner(ctx, target))
-            }
-            "get_members" => is_admin(ctx) || (is_reader(ctx) && is_owner(ctx, target)),
-            "get_member" => {
-                is_admin(ctx)
-                    || (is_reader(ctx) && (is_owner(ctx, target) || is_target_member(ctx, target)))
-            }
-            "modify_member" => is_admin(ctx) || (is_member(ctx) && is_target_member(ctx, target)),
-
-            // Metadef read rules: admin or reader
-            "get_metadef_namespace"
-            | "get_metadef_namespaces"
-            | "get_metadef_objects"
-            | "get_metadef_object"
-            | "list_metadef_resource_types"
-            | "get_metadef_resource_type"
-            | "get_metadef_properties"
-            | "get_metadef_property"
-            | "get_metadef_tags"
-            | "get_metadef_tag" => is_admin(ctx) || is_reader(ctx),
-
-            // Fail-closed for any unknown rule
-            _ => return Err(PolicyError::UnknownRule(rule.to_string())),
-        };
-
-        if allowed {
-            Ok(())
-        } else {
-            Err(PolicyError::Forbidden {
+        let mut visiting = HashSet::new();
+        match eval_rule_kleene(rule, &self.rules, ctx, target, &mut visiting, 0) {
+            Some(true) => Ok(()),
+            Some(false) => Err(PolicyError::Forbidden {
                 rule: rule.to_string(),
                 reason: "caller lacks required role or project scope".to_string(),
-            })
+            }),
+            None => Err(PolicyError::Forbidden {
+                rule: rule.to_string(),
+                reason: "policy evaluation indeterminate (cycle, invalid syntax, or unknown sub-rule; fail-closed)".to_string(),
+            }),
         }
     }
 
@@ -167,36 +156,4 @@ impl PolicyEnforcer {
     pub fn is_allowed(&self, rule: &str, ctx: &PolicyContext, target: &PolicyTarget) -> bool {
         self.enforce(rule, ctx, target).is_ok()
     }
-}
-
-fn has_role(ctx: &PolicyContext, role: &str) -> bool {
-    ctx.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
-}
-
-fn is_admin(ctx: &PolicyContext) -> bool {
-    ctx.is_admin || has_role(ctx, "admin") || has_role(ctx, "service")
-}
-
-fn is_member(ctx: &PolicyContext) -> bool {
-    is_admin(ctx) || has_role(ctx, "member")
-}
-
-fn is_reader(ctx: &PolicyContext) -> bool {
-    is_admin(ctx) || has_role(ctx, "reader") || has_role(ctx, "member")
-}
-
-fn is_owner(ctx: &PolicyContext, target: &PolicyTarget) -> bool {
-    !ctx.project_id.is_empty() && target.owner.as_deref() == Some(ctx.project_id.as_str())
-}
-
-fn is_target_member(ctx: &PolicyContext, target: &PolicyTarget) -> bool {
-    !ctx.project_id.is_empty() && target.member.as_deref() == Some(ctx.project_id.as_str())
-}
-
-fn is_public_or_community(target: &PolicyTarget) -> bool {
-    target.is_public
-        || matches!(
-            target.visibility.as_deref(),
-            Some("public") | Some("community")
-        )
 }
