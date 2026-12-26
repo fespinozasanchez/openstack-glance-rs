@@ -170,11 +170,19 @@ pub async fn download_image(
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
+    let member_opt = if !identity.is_admin && img.owner.as_deref() != Some(identity.project_id.as_str()) {
+        glance_db::members::get_member(db.pool(), &image_id, &identity.project_id)
+            .await
+            .ok()
+            .map(|m| m.member)
+    } else {
+        None
+    };
     authorize(
         &state,
         &identity,
         "download_image",
-        &image_to_policy_target(&img, None),
+        &image_to_policy_target(&img, member_opt),
     )?;
 
     if img.status == "deactivated" && !identity.is_admin {

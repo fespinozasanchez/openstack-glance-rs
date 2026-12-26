@@ -678,7 +678,15 @@ pub async fn get_image(
     let identity = authenticate(&state, &headers).await?;
     let db = state.require_db()?;
     let img = db_get_image(db.pool(), &image_id).await?;
-    let target = image_to_policy_target(&img, None);
+    let member_opt = if !identity.is_admin && img.owner.as_deref() != Some(identity.project_id.as_str()) {
+        glance_db::members::get_member(db.pool(), &image_id, &identity.project_id)
+            .await
+            .ok()
+            .map(|m| m.member)
+    } else {
+        None
+    };
+    let target = image_to_policy_target(&img, member_opt);
     authorize(&state, &identity, "get_image", &target)?;
 
     let etag = format!("\"{}\"", img.checksum.as_deref().unwrap_or(&img.id));
