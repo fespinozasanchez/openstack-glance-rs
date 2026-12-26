@@ -32,6 +32,15 @@ use crate::auth::{
     owner_target,
 };
 use crate::error::ApiError;
+use crate::glance_download::{
+    build_glance_download_urls, build_no_redirect_client, prefetch_glance_download_meta,
+    resolve_glance_endpoint,
+};
+use crate::image_decompression::decompress_staged_file;
+use crate::inject_metadata::{
+    PLUGIN_IMAGE_DECOMPRESSION, PLUGIN_INJECT_IMAGE_METADATA, compute_injected_metadata,
+    is_import_plugin_enabled,
+};
 use crate::property_protections::PropertyOperation;
 use crate::state::AppState;
 
@@ -1190,16 +1199,39 @@ pub async fn import_image(
         return Err(ApiError::bad_request("No target store configured"));
     }
 
-    // Pre-validate glance-download URL against SSRF guard before mutating status.
-    let glance_download_url = if req.method.name == "glance-download" {
+    // Pre-validate glance-download endpoint (static config or Keystone catalog)
+    // and pre-fetch remote metadata (existence, active status, size cap, SSRF guard)
+    // before mutating local image status.
+    let caller_token = headers
+        .get(X_AUTH_TOKEN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let glance_download_target = if req.method.name == "glance-download" {
         let region = req.method.glance_region.as_deref().unwrap_or_default();
         let remote_id = req.method.glance_image_id.as_deref().unwrap_or_default();
-        Some(resolve_glance_download_url(
+        let endpoint = resolve_glance_endpoint(
             &state.config.glance_region_endpoints,
             region,
+            req.method.glance_service_interface.as_deref(),
+            caller_token,
+            state.validator.as_ref(),
+        )
+        .await?;
+        let (meta_url, file_url) = build_glance_download_urls(
+            &endpoint,
             remote_id,
             state.config.glance_download_allow_private_ips,
-        )?)
+        )?;
+        let client = build_no_redirect_client()?;
+        let meta = prefetch_glance_download_meta(
+            &client,
+            &meta_url,
+            caller_token,
+            state.config.glance_download_allow_private_ips,
+            state.config.image_size_cap,
+        )
+        .await?;
+        Some((file_url, meta.size))
     } else {
         None
     };
@@ -1216,6 +1248,20 @@ pub async fn import_image(
             let staging_path = std::path::PathBuf::from(&state.config.staging_dir).join(&image_id);
             let mut upload_path = staging_path.clone();
             let mut converted_tmp: Option<std::path::PathBuf> = None;
+
+            if is_import_plugin_enabled(
+                &state.config.image_import_plugins,
+                PLUGIN_IMAGE_DECOMPRESSION,
+            ) && let Err(err) = decompress_staged_file(
+                &staging_path,
+                state.config.image_size_cap,
+                img.container_format.as_deref(),
+            )
+            .await
+            {
+                let _ = set_image_status(db.pool(), &image_id, expected_from).await;
+                return Err(err);
+            }
 
             if let Some(target_fmt) = state.config.image_conversion_output_format.as_deref()
                 && let Some(src_fmt) = img.disk_format.as_deref()
@@ -1270,6 +1316,50 @@ pub async fn import_image(
             if let Some(tmp_path) = converted_tmp {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
             }
+
+            if res.is_ok()
+                && is_import_plugin_enabled(
+                    &state.config.image_import_plugins,
+                    PLUGIN_INJECT_IMAGE_METADATA,
+                )
+            {
+                let policy_ctx = identity_to_policy_ctx(&identity);
+                let injected = compute_injected_metadata(
+                    &img.properties,
+                    &state.config.inject_metadata_properties,
+                    &identity.roles,
+                    &state.config.inject_metadata_ignore_roles,
+                    &state.property_protections,
+                    &policy_ctx,
+                    &state.policy,
+                );
+                if !injected.skipped_reserved.is_empty() {
+                    tracing::warn!(
+                        image_id = %image_id,
+                        keys = ?injected.skipped_reserved,
+                        "inject_image_metadata skipped reserved os_glance keys"
+                    );
+                }
+                if !injected.skipped_invalid.is_empty() {
+                    tracing::warn!(
+                        image_id = %image_id,
+                        keys = ?injected.skipped_invalid,
+                        "inject_image_metadata skipped invalid keys"
+                    );
+                }
+                if !injected.skipped_protected.is_empty() {
+                    tracing::warn!(
+                        image_id = %image_id,
+                        keys = ?injected.skipped_protected,
+                        "inject_image_metadata skipped keys denied by property_protections"
+                    );
+                }
+                if !injected.to_apply.is_empty() {
+                    let mut inject_patch = UpdateImage::default();
+                    inject_patch.set_properties = injected.to_apply;
+                    let _ = db_update_image(db.pool(), &image_id, &inject_patch).await;
+                }
+            }
             res
         }
         "web-download" => {
@@ -1292,21 +1382,20 @@ pub async fn import_image(
             }
         }
         "glance-download" => {
-            let url = glance_download_url.as_deref().unwrap_or_default();
-            let caller_token = headers
-                .get(X_AUTH_TOKEN)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
+            let (url, expected_size) = match glance_download_target {
+                Some((u, s)) => (u, s),
+                None => (String::new(), None),
+            };
             match HttpStore::new_with_options(
                 "glance-download",
                 state.config.glance_download_allow_private_ips,
             ) {
                 Ok(http) => {
                     match http
-                        .get_stream_with_headers(url, &[("X-Auth-Token", caller_token)])
+                        .get_stream_with_headers(&url, &[("X-Auth-Token", caller_token)])
                         .await
                     {
-                        Ok((rx, size_hint)) => primary_store
+                        Ok((rx, size_hint)) => match primary_store
                             .put_stream(
                                 &image_id,
                                 rx,
@@ -1315,7 +1404,25 @@ pub async fn import_image(
                                 &state.config.hashing_algorithm,
                             )
                             .await
-                            .map_err(ApiError::from),
+                        {
+                            Ok(obj) => {
+                                if let Some(exp) = expected_size
+                                    && obj.size != exp
+                                {
+                                    let _ = primary_store.delete(&obj.uri).await;
+                                    Err(ApiError::new(
+                                        StatusCode::BAD_GATEWAY,
+                                        format!(
+                                            "Downloaded data size ({}) does not match expected source image size ({exp})",
+                                            obj.size
+                                        ),
+                                    ))
+                                } else {
+                                    Ok(obj)
+                                }
+                            }
+                            Err(e) => Err(e.into()),
+                        },
                         Err(e) => Err(e.into()),
                     }
                 }
