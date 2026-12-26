@@ -1,3 +1,5 @@
+pub mod helpers;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
@@ -6,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use md5::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
@@ -16,10 +18,18 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{RwLock, mpsc};
 
+pub use helpers::{
+    SwiftSloSegment, build_complete_multipart_xml, build_slo_manifest_json, canonicalize_s3_query,
+    is_slo_header, parse_initiate_multipart_upload_id, parse_keystone_object_store_endpoint,
+    parse_slo_manifest_paths, parse_swift_user, percent_encode_rfc3986,
+};
+
 /// Bounded chunk size for streaming image reads (1 MiB).
 pub const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 /// Bounded channel depth for streaming backpressure (4 MiB in flight max).
 pub const STREAM_CHANNEL_CAPACITY: usize = 4;
+/// Maximum pre-multipart/pre-SLO buffer when stream length is unknown (64 MiB).
+const MAX_SINGLE_PART_BUFFER: u64 = 64 * 1024 * 1024;
 
 /// Number of bytes in 1 GiB (used to convert Cinder volume sizes).
 const BYTES_PER_GIB: u64 = 1_073_741_824;
@@ -29,6 +39,10 @@ pub const DEFAULT_S3_REGION: &str = "us-east-1";
 pub const DEFAULT_S3_LARGE_OBJECT_SIZE: u64 = 100 * 1024 * 1024;
 /// Default S3 multipart chunk size (10 MiB).
 pub const DEFAULT_S3_LARGE_OBJECT_CHUNK_SIZE: u64 = 10 * 1024 * 1024;
+/// Default Swift SLO threshold (5 GiB).
+pub const DEFAULT_SWIFT_LARGE_OBJECT_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+/// Default Swift SLO segment size (200 MiB).
+pub const DEFAULT_SWIFT_LARGE_OBJECT_CHUNK_SIZE: u64 = 200 * 1024 * 1024;
 
 fn build_http_client(ca_file: Option<&str>) -> Result<reqwest::Client, StoreError> {
     let mut builder = reqwest::Client::builder();
@@ -130,18 +144,23 @@ pub fn sign_s3_v4_headers(
     ]
 }
 
-fn split_endpoint_host_and_path(url: &str) -> (String, String) {
+fn split_endpoint_host_path_query(url: &str) -> (String, String, String) {
     let without_scheme = url
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(url);
-    match without_scheme.find('/') {
+    let (host_and_path, raw_query) = match without_scheme.split_once('?') {
+        Some((hp, q)) => (hp, q),
+        None => (without_scheme, ""),
+    };
+    let (host, path) = match host_and_path.find('/') {
         Some(idx) => (
-            without_scheme[..idx].to_string(),
-            without_scheme[idx..].to_string(),
+            host_and_path[..idx].to_string(),
+            host_and_path[idx..].to_string(),
         ),
-        None => (without_scheme.to_string(), "/".to_string()),
-    }
+        None => (host_and_path.to_string(), "/".to_string()),
+    };
+    (host, path, canonicalize_s3_query(raw_query))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,51 +827,25 @@ impl HttpStore {
         }
     }
 
-    fn validate_http_uri(&self, uri: &str) -> Result<reqwest::Url, StoreError> {
+    pub fn validate_http_uri(&self, uri: &str) -> Result<reqwest::Url, StoreError> {
         validate_http_uri_ssrf(uri, self.allow_private)
     }
-}
 
-#[async_trait]
-impl ImageStore for HttpStore {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn store_type(&self) -> &str {
-        "http"
-    }
-
-    async fn put(
-        &self,
-        _image_id: &str,
-        _data: Bytes,
-        _hash_algo: &str,
-    ) -> Result<StoredObject, StoreError> {
-        Err(StoreError::Unsupported(
-            "http store is read-only and does not support put".into(),
-        ))
-    }
-
-    async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
-        let (mut rx, _size) = self.get_stream(uri).await?;
-        let mut out = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            out.extend_from_slice(&chunk?);
-        }
-        Ok(Bytes::from(out))
-    }
-
-    async fn get_stream(
+    /// Stream an HTTP/HTTPS resource with optional extra request headers
+    /// while enforcing the SSRF guard on the initial URL and every redirect.
+    pub async fn get_stream_with_headers(
         &self,
         uri: &str,
+        extra_headers: &[(&str, &str)],
     ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
         let mut current = self.validate_http_uri(uri)?;
         let mut redirects = 0u8;
         let resp = loop {
-            let resp = self
-                .client
-                .get(current.clone())
+            let mut req = self.client.get(current.clone());
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| StoreError::Io(format!("HTTP GET failed for '{current}': {e}")))?;
@@ -919,6 +912,44 @@ impl ImageStore for HttpStore {
             }
         });
         Ok((rx, size_hint))
+    }
+}
+
+#[async_trait]
+impl ImageStore for HttpStore {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn store_type(&self) -> &str {
+        "http"
+    }
+
+    async fn put(
+        &self,
+        _image_id: &str,
+        _data: Bytes,
+        _hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        Err(StoreError::Unsupported(
+            "http store is read-only and does not support put".into(),
+        ))
+    }
+
+    async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let (mut rx, _size) = self.get_stream(uri).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
+        self.get_stream_with_headers(uri, &[]).await
     }
 
     async fn delete(&self, _uri: &str) -> Result<(), StoreError> {
@@ -1450,6 +1481,105 @@ impl CinderStore {
                 )
             })
     }
+
+    /// Retrieve raw Cinder v3 volume metadata JSON (`GET /volumes/{id}`).
+    pub async fn get_volume(&self, uri: &str) -> Result<serde_json::Value, StoreError> {
+        let vol_id = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/volumes/{vol_id}");
+        let mut req = self.client.get(&url);
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("cinder GET volume failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "cinder GET volume returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        resp.json()
+            .await
+            .map_err(|e| StoreError::Io(format!("invalid cinder JSON for '{uri}': {e}")))
+    }
+
+    /// Create a Cinder v3 volume via `POST /volumes`, returning its new volume ID.
+    pub async fn create_volume(
+        &self,
+        name: &str,
+        size_gib: u64,
+        volume_type: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/volumes");
+        let mut vol = serde_json::json!({
+            "name": name,
+            "size": size_gib.max(1),
+        });
+        if let Some(vt) = volume_type.or(self.cinder_volume_type.as_deref()) {
+            vol["volume_type"] = serde_json::Value::String(vt.to_string());
+        }
+        let mut req = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "volume": vol }));
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("cinder POST /volumes failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "cinder POST /volumes returned {}",
+                resp.status()
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| StoreError::Io(format!("invalid cinder create JSON: {e}")))?;
+        body.get("volume")
+            .and_then(|v| v.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| StoreError::Io("missing volume.id in cinder create response".into()))
+    }
+
+    /// Extend a Cinder v3 volume (`POST /volumes/{id}/action` `os-extend`).
+    pub async fn extend_volume(&self, uri: &str, new_size_gib: u64) -> Result<(), StoreError> {
+        let vol_id = Self::parse_uri(uri)?;
+        let endpoint = self.require_endpoint()?;
+        let url = format!("{endpoint}/volumes/{vol_id}/action");
+        let mut req = self
+            .client
+            .post(&url)
+            .json(&serde_json::json!({ "os-extend": { "new_size": new_size_gib.max(1) } }));
+        if let Some(token) = &self.auth_token {
+            req = req.header("X-Auth-Token", token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("cinder extend failed for '{uri}': {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(StoreError::NotFound(uri.to_string()));
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "cinder extend returned {} for '{uri}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1470,8 +1600,10 @@ impl ImageStore for CinderStore {
     ) -> Result<StoredObject, StoreError> {
         validate_image_id(image_id)?;
         let _ = self.require_endpoint()?;
+        // Upstream glance_store attaches the Cinder volume to the host via os-brick
+        // (iSCSI/FC/RBD/multipath) and writes raw block data directly to the device node.
         Err(StoreError::Unsupported(
-            "cinder store requires direct block volume attachment for put".into(),
+            "cinder store block data-plane put requires host os-brick volume attachment".into(),
         ))
     }
 
@@ -1479,7 +1611,7 @@ impl ImageStore for CinderStore {
         let _vol_id = Self::parse_uri(uri)?;
         let _ = self.require_endpoint()?;
         Err(StoreError::Unsupported(
-            "cinder store requires direct block volume attachment for get".into(),
+            "cinder store block data-plane get requires host os-brick volume attachment".into(),
         ))
     }
 
@@ -1508,30 +1640,7 @@ impl ImageStore for CinderStore {
     }
 
     async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
-        let vol_id = Self::parse_uri(uri)?;
-        let endpoint = self.require_endpoint()?;
-        let url = format!("{endpoint}/volumes/{vol_id}");
-        let mut req = self.client.get(&url);
-        if let Some(token) = &self.auth_token {
-            req = req.header("X-Auth-Token", token);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| StoreError::Io(format!("cinder GET volume failed for '{uri}': {e}")))?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(StoreError::NotFound(uri.to_string()));
-        }
-        if !resp.status().is_success() {
-            return Err(StoreError::Io(format!(
-                "cinder GET volume returned {} for '{uri}'",
-                resp.status()
-            )));
-        }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| StoreError::Io(format!("invalid cinder JSON for '{uri}': {e}")))?;
+        let body = self.get_volume(uri).await?;
         let size_gib = body
             .get("volume")
             .and_then(|v| v.get("size"))
@@ -1541,6 +1650,13 @@ impl ImageStore for CinderStore {
             })?;
         Ok(size_gib.saturating_mul(BYTES_PER_GIB))
     }
+}
+
+#[derive(Debug, Clone)]
+struct SwiftAuthCache {
+    token: String,
+    endpoint: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 /// OpenStack Swift object image store (`swift://`, `swift+http://`, `swift+https://`, `swift+config://`).
@@ -1553,7 +1669,13 @@ pub struct SwiftStore {
     pub key: Option<String>,
     pub multi_tenant: bool,
     pub ca_file: Option<String>,
+    pub large_object_size: u64,
+    pub large_object_chunk_size: u64,
+    pub project_name: Option<String>,
+    pub project_domain_name: String,
+    pub user_domain_name: String,
     auth_token: Option<String>,
+    auth_cache: Arc<RwLock<Option<SwiftAuthCache>>>,
     client: reqwest::Client,
 }
 
@@ -1575,18 +1697,48 @@ impl SwiftStore {
             name: name.into(),
             endpoint: endpoint.map(|s| s.trim_end_matches('/').to_string()),
             container: container.into(),
-            auth_address,
+            auth_address: auth_address.map(|s| s.trim_end_matches('/').to_string()),
             user,
             key,
             multi_tenant,
             ca_file,
+            large_object_size: DEFAULT_SWIFT_LARGE_OBJECT_SIZE,
+            large_object_chunk_size: DEFAULT_SWIFT_LARGE_OBJECT_CHUNK_SIZE,
+            project_name: None,
+            project_domain_name: "Default".to_string(),
+            user_domain_name: "Default".to_string(),
             auth_token,
+            auth_cache: Arc::new(RwLock::new(None)),
             client,
         })
     }
 
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Configure SLO threshold and segment chunk size in bytes.
+    pub fn with_large_object_config(mut self, size: u64, chunk_size: u64) -> Self {
+        self.large_object_size = size.max(1);
+        self.large_object_chunk_size = chunk_size.max(1);
+        self
+    }
+
+    /// Configure Keystone v3 project/domain scoping for dynamic token acquisition.
+    pub fn with_keystone_scope(
+        mut self,
+        project_name: Option<String>,
+        project_domain_name: Option<String>,
+        user_domain_name: Option<String>,
+    ) -> Self {
+        self.project_name = project_name.filter(|s| !s.trim().is_empty());
+        if let Some(d) = project_domain_name.filter(|s| !s.trim().is_empty()) {
+            self.project_domain_name = d;
+        }
+        if let Some(d) = user_domain_name.filter(|s| !s.trim().is_empty()) {
+            self.user_domain_name = d;
+        }
         self
     }
 
@@ -1621,13 +1773,218 @@ impl SwiftStore {
         Ok((container.to_string(), object_id.to_string()))
     }
 
-    fn require_endpoint(&self) -> Result<&str, StoreError> {
-        self.endpoint
-            .as_deref()
+    async fn resolve_auth_and_endpoint(&self) -> Result<(Option<String>, String), StoreError> {
+        if let Some(token) = &self.auth_token {
+            let endpoint = self
+                .endpoint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    StoreError::Unsupported("swift endpoint is not configured".into())
+                })?;
+            return Ok((Some(token.clone()), endpoint));
+        }
+
+        // Check cached Keystone v3 token
+        {
+            let guard = self.auth_cache.read().await;
+            if let Some(cached) = guard.as_ref() {
+                let fresh = match cached.expires_at {
+                    Some(exp) => exp > Utc::now() + chrono::Duration::seconds(30),
+                    None => true,
+                };
+                if fresh {
+                    let ep = self
+                        .endpoint
+                        .clone()
+                        .or_else(|| cached.endpoint.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(endpoint) = ep {
+                        return Ok((Some(cached.token.clone()), endpoint));
+                    }
+                }
+            }
+        }
+
+        // Acquire Keystone v3 token if auth_address + user + key are configured
+        if let (Some(auth_addr), Some(user_raw), Some(password)) = (
+            self.auth_address.as_deref(),
+            self.user.as_deref(),
+            self.key.as_deref(),
+        ) {
+            let token_url = if auth_addr.ends_with("/v3") {
+                format!("{auth_addr}/auth/tokens")
+            } else {
+                format!("{auth_addr}/v3/auth/tokens")
+            };
+            let (parsed_project, username) = parse_swift_user(user_raw);
+            let project = self.project_name.as_deref().or(parsed_project.as_deref());
+            let mut auth_body = serde_json::json!({
+                "auth": {
+                    "identity": {
+                        "methods": ["password"],
+                        "password": {
+                            "user": {
+                                "name": username,
+                                "domain": { "name": self.user_domain_name },
+                                "password": password,
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(proj) = project {
+                auth_body["auth"]["scope"] = serde_json::json!({
+                    "project": {
+                        "name": proj,
+                        "domain": { "name": self.project_domain_name },
+                    }
+                });
+            }
+            let resp = self
+                .client
+                .post(&token_url)
+                .json(&auth_body)
+                .send()
+                .await
+                .map_err(|e| {
+                    StoreError::Io(format!(
+                        "swift keystone auth failed for '{token_url}': {e}"
+                    ))
+                })?;
+            if !resp.status().is_success() {
+                return Err(StoreError::Io(format!(
+                    "swift keystone auth returned {} for '{token_url}'",
+                    resp.status()
+                )));
+            }
+            let token = resp
+                .headers()
+                .get("x-subject-token")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    StoreError::Io("keystone auth response missing X-Subject-Token header".into())
+                })?;
+            let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            let expires_at = body
+                .get("token")
+                .and_then(|t| t.get("expires_at"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let catalog_ep = parse_keystone_object_store_endpoint(&body, "public");
+            let endpoint = self
+                .endpoint
+                .clone()
+                .or_else(|| catalog_ep.clone())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    StoreError::Unsupported(
+                        "swift endpoint is not configured and not found in Keystone catalog".into(),
+                    )
+                })?;
+            *self.auth_cache.write().await = Some(SwiftAuthCache {
+                token: token.clone(),
+                endpoint: catalog_ep,
+                expires_at,
+            });
+            return Ok((Some(token), endpoint));
+        }
+
+        let endpoint = self
+            .endpoint
+            .clone()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                StoreError::Unsupported("swift endpoint is not configured".into())
-            })
+            .ok_or_else(|| StoreError::Unsupported("swift endpoint is not configured".into()))?;
+        Ok((None, endpoint))
+    }
+
+    async fn upload_single(
+        &self,
+        endpoint: &str,
+        token: Option<&str>,
+        image_id: &str,
+        data: Bytes,
+    ) -> Result<(), StoreError> {
+        let url = format!("{endpoint}/{}/{image_id}", self.container);
+        let mut req = self.client.put(&url).body(data);
+        if let Some(t) = token {
+            req = req.header("X-Auth-Token", t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift PUT failed for '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift PUT returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn upload_slo_segment(
+        &self,
+        endpoint: &str,
+        token: Option<&str>,
+        image_id: &str,
+        seg_num: u32,
+        data: Bytes,
+    ) -> Result<SwiftSloSegment, StoreError> {
+        let seg_container = format!("{}_segments", self.container);
+        let rel_path = format!("{seg_container}/{image_id}/{seg_num:08}");
+        let url = format!("{endpoint}/{rel_path}");
+        let size_bytes = data.len() as u64;
+        let local_md5 = hex::encode(Md5::digest(&data));
+
+        let mut req = self.client.put(&url).body(data);
+        if let Some(t) = token {
+            req = req.header("X-Auth-Token", t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("swift segment PUT failed for '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "swift segment PUT returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(local_md5);
+        Ok(SwiftSloSegment {
+            path: format!("/{rel_path}"),
+            etag,
+            size_bytes,
+        })
+    }
+
+    async fn cleanup_slo_segments(
+        &self,
+        endpoint: &str,
+        token: Option<&str>,
+        segments: &[SwiftSloSegment],
+    ) {
+        for seg in segments {
+            let trimmed = seg.path.trim_start_matches('/');
+            let url = format!("{endpoint}/{trimmed}");
+            let mut req = self.client.delete(&url);
+            if let Some(t) = token {
+                req = req.header("X-Auth-Token", t);
+            }
+            if let Err(e) = req.send().await {
+                tracing::warn!(url = %url, error = %e, "failed to clean up Swift SLO segment");
+            }
+        }
     }
 }
 
@@ -1649,25 +2006,156 @@ impl ImageStore for SwiftStore {
     ) -> Result<StoredObject, StoreError> {
         validate_image_id(image_id)?;
         validate_image_id(&self.container)?;
-        let endpoint = self.require_endpoint()?;
+        let (token, endpoint) = self.resolve_auth_and_endpoint().await?;
         let (checksum_md5, os_hash_algo, os_hash_value) = compute_hashes(&data, hash_algo);
         let size = data.len() as u64;
-        let url = format!("{endpoint}/{}/{image_id}", self.container);
+        self.upload_single(&endpoint, token.as_deref(), image_id, data)
+            .await?;
+        Ok(StoredObject {
+            uri: format!("swift://{}/{image_id}", self.container),
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
 
-        let mut req = self.client.put(&url).body(data);
-        if let Some(token) = &self.auth_token {
-            req = req.header("X-Auth-Token", token);
+    async fn put_stream(
+        &self,
+        image_id: &str,
+        mut rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+        size_hint: Option<u64>,
+        max_size: u64,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        validate_image_id(&self.container)?;
+        let (token, endpoint) = self.resolve_auth_and_endpoint().await?;
+
+        let threshold = self.large_object_size.max(1);
+        let chunk_size = self.large_object_chunk_size.max(1) as usize;
+        let pre_slo_cap = threshold.min(MAX_SINGLE_PART_BUFFER) as usize;
+        let mut use_slo = size_hint.is_some_and(|h| h > threshold);
+
+        let mut hasher = StreamingHasher::new(hash_algo);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut segments: Vec<SwiftSloSegment> = Vec::new();
+        let mut seg_num: u32 = 1;
+
+        while let Some(item) = rx.recv().await {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(e) => {
+                    self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                        .await;
+                    return Err(e);
+                }
+            };
+            if hasher.size().saturating_add(chunk.len() as u64) > max_size {
+                self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                    .await;
+                return Err(StoreError::Invalid(format!(
+                    "uploaded image exceeds configured image_size_cap ({max_size} bytes)"
+                )));
+            }
+            hasher.update(&chunk);
+            buf.extend_from_slice(&chunk);
+
+            if !use_slo && buf.len() > pre_slo_cap {
+                use_slo = true;
+            }
+            if use_slo {
+                while buf.len() >= chunk_size {
+                    let seg_bytes: Vec<u8> = buf.drain(..chunk_size).collect();
+                    match self
+                        .upload_slo_segment(
+                            &endpoint,
+                            token.as_deref(),
+                            image_id,
+                            seg_num,
+                            Bytes::from(seg_bytes),
+                        )
+                        .await
+                    {
+                        Ok(seg) => {
+                            segments.push(seg);
+                            seg_num += 1;
+                        }
+                        Err(e) => {
+                            self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                                .await;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| StoreError::Io(format!("swift PUT failed for '{url}': {e}")))?;
-        if !resp.status().is_success() {
-            return Err(StoreError::Io(format!(
-                "swift PUT returned {} for '{url}'",
-                resp.status()
-            )));
+
+        if !use_slo {
+            self.upload_single(&endpoint, token.as_deref(), image_id, Bytes::from(buf))
+                .await?;
+        } else {
+            if !buf.is_empty() {
+                match self
+                    .upload_slo_segment(
+                        &endpoint,
+                        token.as_deref(),
+                        image_id,
+                        seg_num,
+                        Bytes::from(buf),
+                    )
+                    .await
+                {
+                    Ok(seg) => segments.push(seg),
+                    Err(e) => {
+                        self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+
+            let manifest = match build_slo_manifest_json(&segments) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                        .await;
+                    return Err(e);
+                }
+            };
+            let manifest_url = format!(
+                "{endpoint}/{}/{image_id}?multipart-manifest=put",
+                self.container
+            );
+            let mut req = self
+                .client
+                .put(&manifest_url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(manifest);
+            if let Some(t) = token.as_deref() {
+                req = req.header("X-Auth-Token", t);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                        .await;
+                    return Err(StoreError::Io(format!(
+                        "swift SLO manifest PUT failed for '{manifest_url}': {e}"
+                    )));
+                }
+            };
+            if !resp.status().is_success() {
+                self.cleanup_slo_segments(&endpoint, token.as_deref(), &segments)
+                    .await;
+                return Err(StoreError::Io(format!(
+                    "swift SLO manifest PUT returned {} for '{manifest_url}'",
+                    resp.status()
+                )));
+            }
         }
+
+        let (size, checksum_md5, os_hash_algo, os_hash_value) = hasher.finalize();
         Ok(StoredObject {
             uri: format!("swift://{}/{image_id}", self.container),
             size,
@@ -1678,12 +2166,24 @@ impl ImageStore for SwiftStore {
     }
 
     async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let (mut rx, _) = self.get_stream(uri).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
         let (container, object_id) = Self::parse_uri(uri)?;
-        let endpoint = self.require_endpoint()?;
+        let (token, endpoint) = self.resolve_auth_and_endpoint().await?;
         let url = format!("{endpoint}/{container}/{object_id}");
         let mut req = self.client.get(&url);
-        if let Some(token) = &self.auth_token {
-            req = req.header("X-Auth-Token", token);
+        if let Some(t) = token.as_deref() {
+            req = req.header("X-Auth-Token", t);
         }
         let resp = req
             .send()
@@ -1698,18 +2198,68 @@ impl ImageStore for SwiftStore {
                 resp.status()
             )));
         }
-        resp.bytes()
-            .await
-            .map_err(|e| StoreError::Io(format!("failed to read swift body for '{uri}': {e}")))
+        let size_hint = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "failed reading swift stream for '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((rx, size_hint))
     }
 
     async fn delete(&self, uri: &str) -> Result<(), StoreError> {
         let (container, object_id) = Self::parse_uri(uri)?;
-        let endpoint = self.require_endpoint()?;
-        let url = format!("{endpoint}/{container}/{object_id}");
-        let mut req = self.client.delete(&url);
-        if let Some(token) = &self.auth_token {
-            req = req.header("X-Auth-Token", token);
+        let (token, endpoint) = self.resolve_auth_and_endpoint().await?;
+        let base_url = format!("{endpoint}/{container}/{object_id}");
+
+        // Check whether the object is an SLO manifest so segments are cleaned up atomically.
+        let mut head_req = self.client.head(&base_url);
+        if let Some(t) = token.as_deref() {
+            head_req = head_req.header("X-Auth-Token", t);
+        }
+        let is_slo = match head_req.send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                return Err(StoreError::NotFound(uri.to_string()));
+            }
+            Ok(resp) if resp.status().is_success() => is_slo_header(
+                resp.headers()
+                    .get("x-static-large-object")
+                    .and_then(|v| v.to_str().ok()),
+            ),
+            _ => false,
+        };
+
+        let delete_url = if is_slo {
+            format!("{base_url}?multipart-manifest=delete")
+        } else {
+            base_url
+        };
+        let mut req = self.client.delete(&delete_url);
+        if let Some(t) = token.as_deref() {
+            req = req.header("X-Auth-Token", t);
         }
         let resp = req
             .send()
@@ -1729,11 +2279,11 @@ impl ImageStore for SwiftStore {
 
     async fn get_size(&self, uri: &str) -> Result<u64, StoreError> {
         let (container, object_id) = Self::parse_uri(uri)?;
-        let endpoint = self.require_endpoint()?;
+        let (token, endpoint) = self.resolve_auth_and_endpoint().await?;
         let url = format!("{endpoint}/{container}/{object_id}");
         let mut req = self.client.head(&url);
-        if let Some(token) = &self.auth_token {
-            req = req.header("X-Auth-Token", token);
+        if let Some(t) = token.as_deref() {
+            req = req.header("X-Auth-Token", t);
         }
         let resp = req
             .send()
@@ -1865,13 +2415,13 @@ impl S3Store {
         if let (Some(access_key), Some(secret_key)) =
             (self.access_key.as_deref(), self.secret_key.as_deref())
         {
-            let (host, canonical_uri) = split_endpoint_host_and_path(url);
+            let (host, canonical_uri, canonical_query) = split_endpoint_host_path_query(url);
             let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             for (k, v) in sign_s3_v4_headers(
                 method,
                 &host,
                 &canonical_uri,
-                "",
+                &canonical_query,
                 payload,
                 access_key,
                 secret_key,
@@ -1882,6 +2432,120 @@ impl S3Store {
             }
         }
         req
+    }
+
+    async fn put_single(&self, endpoint: &str, image_id: &str, data: Bytes) -> Result<(), StoreError> {
+        let url = format!("{endpoint}/{}/{image_id}", self.bucket);
+        let req = self.apply_sigv4(self.client.put(&url), "PUT", &url, &data);
+        let resp = req
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 PUT failed for '{url}': {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 PUT returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn initiate_multipart(&self, endpoint: &str, image_id: &str) -> Result<String, StoreError> {
+        let url = format!("{endpoint}/{}/{image_id}?uploads", self.bucket);
+        let req = self.apply_sigv4(self.client.post(&url), "POST", &url, &[]);
+        let resp = req.send().await.map_err(|e| {
+            StoreError::Io(format!("s3 InitiateMultipartUpload failed for '{url}': {e}"))
+        })?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 InitiateMultipartUpload returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        let xml = resp.text().await.map_err(|e| {
+            StoreError::Io(format!("failed reading s3 InitiateMultipartUpload XML: {e}"))
+        })?;
+        parse_initiate_multipart_upload_id(&xml)
+    }
+
+    async fn upload_part(
+        &self,
+        endpoint: &str,
+        image_id: &str,
+        upload_id: &str,
+        part_number: u32,
+        data: Bytes,
+    ) -> Result<String, StoreError> {
+        let encoded_id = percent_encode_rfc3986(upload_id);
+        let url = format!(
+            "{endpoint}/{}/{image_id}?partNumber={part_number}&uploadId={encoded_id}",
+            self.bucket
+        );
+        let local_etag = format!("\"{}\"", hex::encode(Md5::digest(&data)));
+        let req = self.apply_sigv4(self.client.put(&url), "PUT", &url, &data);
+        let resp = req
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| StoreError::Io(format!("s3 UploadPart {part_number} failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 UploadPart {part_number} returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(local_etag);
+        Ok(etag)
+    }
+
+    async fn complete_multipart(
+        &self,
+        endpoint: &str,
+        image_id: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<(), StoreError> {
+        let encoded_id = percent_encode_rfc3986(upload_id);
+        let url = format!(
+            "{endpoint}/{}/{image_id}?uploadId={encoded_id}",
+            self.bucket
+        );
+        let xml = build_complete_multipart_xml(parts);
+        let req = self.apply_sigv4(self.client.post(&url), "POST", &url, xml.as_bytes());
+        let resp = req
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .body(xml)
+            .send()
+            .await
+            .map_err(|e| {
+                StoreError::Io(format!("s3 CompleteMultipartUpload failed for '{url}': {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(StoreError::Io(format!(
+                "s3 CompleteMultipartUpload returned {} for '{url}'",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn abort_multipart(&self, endpoint: &str, image_id: &str, upload_id: &str) {
+        let encoded_id = percent_encode_rfc3986(upload_id);
+        let url = format!(
+            "{endpoint}/{}/{image_id}?uploadId={encoded_id}",
+            self.bucket
+        );
+        let req = self.apply_sigv4(self.client.delete(&url), "DELETE", &url, &[]);
+        if let Err(e) = req.send().await {
+            tracing::warn!(url = %url, error = %e, "failed to abort S3 multipart upload");
+        }
     }
 }
 
@@ -1906,20 +2570,111 @@ impl ImageStore for S3Store {
         let endpoint = self.require_endpoint()?;
         let (checksum_md5, os_hash_algo, os_hash_value) = compute_hashes(&data, hash_algo);
         let size = data.len() as u64;
-        let url = format!("{endpoint}/{}/{image_id}", self.bucket);
+        self.put_single(endpoint, image_id, data).await?;
+        Ok(StoredObject {
+            uri: format!("s3://{}/{image_id}", self.bucket),
+            size,
+            checksum_md5,
+            os_hash_algo,
+            os_hash_value,
+        })
+    }
 
-        let req = self.apply_sigv4(self.client.put(&url), "PUT", &url, &data);
-        let resp = req
-            .body(data)
-            .send()
-            .await
-            .map_err(|e| StoreError::Io(format!("s3 PUT failed for '{url}': {e}")))?;
-        if !resp.status().is_success() {
-            return Err(StoreError::Io(format!(
-                "s3 PUT returned {} for '{url}'",
-                resp.status()
-            )));
+    async fn put_stream(
+        &self,
+        image_id: &str,
+        mut rx: mpsc::Receiver<Result<Bytes, StoreError>>,
+        size_hint: Option<u64>,
+        max_size: u64,
+        hash_algo: &str,
+    ) -> Result<StoredObject, StoreError> {
+        validate_image_id(image_id)?;
+        validate_image_id(&self.bucket)?;
+        let endpoint = self.require_endpoint()?;
+
+        let threshold = self.large_object_size.max(1);
+        let chunk_size = self.large_object_chunk_size.max(1) as usize;
+        let pre_mp_cap = threshold.min(MAX_SINGLE_PART_BUFFER) as usize;
+        let mut upload_id: Option<String> = if size_hint.is_some_and(|h| h > threshold) {
+            Some(self.initiate_multipart(endpoint, image_id).await?)
+        } else {
+            None
+        };
+
+        let mut hasher = StreamingHasher::new(hash_algo);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut part_num: u32 = 1;
+
+        while let Some(item) = rx.recv().await {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(uid) = upload_id.as_deref() {
+                        self.abort_multipart(endpoint, image_id, uid).await;
+                    }
+                    return Err(e);
+                }
+            };
+            if hasher.size().saturating_add(chunk.len() as u64) > max_size {
+                if let Some(uid) = upload_id.as_deref() {
+                    self.abort_multipart(endpoint, image_id, uid).await;
+                }
+                return Err(StoreError::Invalid(format!(
+                    "uploaded image exceeds configured image_size_cap ({max_size} bytes)"
+                )));
+            }
+            hasher.update(&chunk);
+            buf.extend_from_slice(&chunk);
+
+            if upload_id.is_none() && buf.len() > pre_mp_cap {
+                upload_id = Some(self.initiate_multipart(endpoint, image_id).await?);
+            }
+            if let Some(uid) = upload_id.as_deref() {
+                while buf.len() >= chunk_size {
+                    let part_bytes: Vec<u8> = buf.drain(..chunk_size).collect();
+                    match self
+                        .upload_part(endpoint, image_id, uid, part_num, Bytes::from(part_bytes))
+                        .await
+                    {
+                        Ok(etag) => {
+                            parts.push((part_num, etag));
+                            part_num += 1;
+                        }
+                        Err(e) => {
+                            self.abort_multipart(endpoint, image_id, uid).await;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
+
+        if let Some(uid) = upload_id.as_deref() {
+            if !buf.is_empty() {
+                match self
+                    .upload_part(endpoint, image_id, uid, part_num, Bytes::from(buf))
+                    .await
+                {
+                    Ok(etag) => parts.push((part_num, etag)),
+                    Err(e) => {
+                        self.abort_multipart(endpoint, image_id, uid).await;
+                        return Err(e);
+                    }
+                }
+            }
+            if let Err(e) = self
+                .complete_multipart(endpoint, image_id, uid, &parts)
+                .await
+            {
+                self.abort_multipart(endpoint, image_id, uid).await;
+                return Err(e);
+            }
+        } else {
+            self.put_single(endpoint, image_id, Bytes::from(buf)).await?;
+        }
+
+        let (size, checksum_md5, os_hash_algo, os_hash_value) = hasher.finalize();
         Ok(StoredObject {
             uri: format!("s3://{}/{image_id}", self.bucket),
             size,
@@ -1930,6 +2685,18 @@ impl ImageStore for S3Store {
     }
 
     async fn get(&self, uri: &str) -> Result<Bytes, StoreError> {
+        let (mut rx, _) = self.get_stream(uri).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(Bytes::from(out))
+    }
+
+    async fn get_stream(
+        &self,
+        uri: &str,
+    ) -> Result<(mpsc::Receiver<Result<Bytes, StoreError>>, Option<u64>), StoreError> {
         let (bucket, key) = Self::parse_uri(uri)?;
         let endpoint = self.require_endpoint()?;
         let url = format!("{endpoint}/{bucket}/{key}");
@@ -1947,9 +2714,36 @@ impl ImageStore for S3Store {
                 resp.status()
             )));
         }
-        resp.bytes()
-            .await
-            .map_err(|e| StoreError::Io(format!("failed to read s3 body for '{uri}': {e}")))
+        let size_hint = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let uri_owned = uri.to_string();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            let mut resp = resp;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(StoreError::Io(format!(
+                                "failed reading s3 stream for '{uri_owned}': {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((rx, size_hint))
     }
 
     async fn delete(&self, uri: &str) -> Result<(), StoreError> {
