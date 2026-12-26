@@ -34,6 +34,7 @@ RUN mkdir -p \
     && echo "pub fn _d(){}" > crates/glance-db/src/lib.rs \
     && echo "pub fn _d(){}" > crates/glance-api/src/lib.rs \
     && echo "fn main(){}" > crates/glance-api/src/main.rs \
+    && echo "pub fn _d(){}" > crates/glance-cli/src/lib.rs \
     && echo "fn main(){}" > crates/glance-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl \
     && rm -rf crates/*/src
@@ -47,6 +48,7 @@ RUN touch crates/glance-config/src/lib.rs \
           crates/glance-db/src/lib.rs \
           crates/glance-api/src/lib.rs \
           crates/glance-api/src/main.rs \
+          crates/glance-cli/src/lib.rs \
           crates/glance-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl
 
