@@ -361,12 +361,30 @@ fn location_matches_store_handles_compact_and_spaced_json() {
     assert!(location_matches_store(Some(r#"{"store":"rbd"}"#), "rbd"));
     assert!(location_matches_store(Some(r#"{"store": "rbd"}"#), "rbd"));
     assert!(location_matches_store(
+        Some("{\n  \"store\" :\t\"rbd\",\n  \"nested\": {\"store\": \"file\"}\n}"),
+        "rbd"
+    ));
+    assert!(!location_matches_store(
+        Some(r#"{"nested":{"store":"rbd"}}"#),
+        "rbd"
+    ));
+    assert!(location_matches_store(
         Some(r#"{"extra":1,"store":"file"}"#),
         "file"
     ));
+    assert!(location_matches_store(Some(r#"{"store":""}"#), ""));
     assert!(!location_matches_store(Some(r#"{"store":"file-backup"}"#), "file"));
+    assert!(!location_matches_store(Some(r#"{"store":"rbd*"}"#), "rbd"));
+    assert!(!location_matches_store(Some(r#"{"store":"*"}"#), "rbd"));
     assert!(!location_matches_store(Some(r#"{"store":"file"}"#), "rbd"));
+    assert!(!location_matches_store(Some(r#"{"store":123}"#), "123"));
+    assert!(!location_matches_store(Some(r#"{"store":null}"#), "null"));
+    assert!(!location_matches_store(Some(r#"{"store":true}"#), "true"));
+    assert!(!location_matches_store(Some(r#"{"store":["rbd"]}"#), "rbd"));
+    assert!(!location_matches_store(Some(r#"{}"#), "file"));
+    assert!(!location_matches_store(Some(r#"["rbd"]"#), "rbd"));
     assert!(!location_matches_store(Some("not-json"), "file"));
+    assert!(!location_matches_store(Some(r#"{"store":"rbd"#), "rbd"));
     assert!(!location_matches_store(None, "file"));
 }
 
@@ -377,9 +395,33 @@ fn resolve_sort_and_update_image_nullable_fields() {
 
     assert_eq!(resolve_sort(None, None), ("i.created_at", "DESC"));
     assert_eq!(resolve_sort(Some("name"), Some("asc")), ("i.name", "ASC"));
+    assert_eq!(resolve_sort(Some("status"), Some("ASC")), ("i.status", "ASC"));
     assert_eq!(resolve_sort(Some("size"), Some("ASC")), ("i.size", "ASC"));
+    assert_eq!(
+        resolve_sort(Some("updated_at"), Some("Asc")),
+        ("i.updated_at", "ASC")
+    );
+    assert_eq!(
+        resolve_sort(Some("disk_format"), Some("desc")),
+        ("i.disk_format", "DESC")
+    );
+    assert_eq!(
+        resolve_sort(Some("container_format"), Some("DESC")),
+        ("i.container_format", "DESC")
+    );
     assert_eq!(resolve_sort(Some("id"), Some("desc")), ("i.id", "DESC"));
-    assert_eq!(resolve_sort(Some("unknown_col"), Some("asc")), ("i.created_at", "ASC"));
+    assert_eq!(
+        resolve_sort(Some("created_at"), Some("asc")),
+        ("i.created_at", "ASC")
+    );
+    assert_eq!(
+        resolve_sort(Some("unknown_col"), Some("asc")),
+        ("i.created_at", "ASC")
+    );
+    assert_eq!(
+        resolve_sort(Some("name"), Some("invalid_dir")),
+        ("i.name", "DESC")
+    );
 
     let u = UpdateImage {
         name: Some(None),
@@ -390,4 +432,9 @@ fn resolve_sort_and_update_image_nullable_fields() {
     assert_eq!(u.name, Some(None));
     assert_eq!(u.disk_format, Some(Some("qcow2".to_string())));
     assert_eq!(u.container_format, None);
+
+    let default_u = UpdateImage::default();
+    assert_eq!(default_u.name, None);
+    assert_eq!(default_u.disk_format, None);
+    assert_eq!(default_u.container_format, None);
 }

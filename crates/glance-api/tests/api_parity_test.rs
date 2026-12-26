@@ -225,18 +225,59 @@ fn json_patch_helper_supports_add_replace_remove_and_blocks_readonly() {
     // Allow removing nullable core fields (explicit Some(None) clears SQL column)
     let rem_name = apply_json_patch(&[json!({ "op": "remove", "path": "/name" })]).unwrap();
     assert_eq!(rem_name.name, Some(None));
+    assert_eq!(rem_name.disk_format, None);
+    assert_eq!(rem_name.container_format, None);
     let rem_df = apply_json_patch(&[json!({ "op": "remove", "path": "/disk_format" })]).unwrap();
     assert_eq!(rem_df.disk_format, Some(None));
     let rem_cf = apply_json_patch(&[json!({ "op": "remove", "path": "/container_format" })]).unwrap();
     assert_eq!(rem_cf.container_format, Some(None));
     let null_name = apply_json_patch(&[json!({ "op": "replace", "path": "/name", "value": null })]).unwrap();
     assert_eq!(null_name.name, Some(None));
-    assert_eq!(
-        apply_json_patch(&[json!({ "op": "remove", "path": "/visibility" })])
-            .expect_err("removing /visibility must fail")
-            .status,
-        StatusCode::BAD_REQUEST
-    );
+    let null_df = apply_json_patch(&[json!({ "op": "replace", "path": "/disk_format", "value": null })]).unwrap();
+    assert_eq!(null_df.disk_format, Some(None));
+    let null_cf = apply_json_patch(&[json!({ "op": "replace", "path": "/container_format", "value": null })]).unwrap();
+    assert_eq!(null_cf.container_format, Some(None));
+    let replaced = apply_json_patch(&[
+        json!({ "op": "replace", "path": "/name", "value": "cirros" }),
+        json!({ "op": "replace", "path": "/disk_format", "value": "raw" }),
+        json!({ "op": "replace", "path": "/container_format", "value": "bare" }),
+        json!({ "op": "add", "path": "/custom_num", "value": 42 }),
+        json!({ "op": "add", "path": "/custom_bool", "value": true }),
+    ])
+    .unwrap();
+    assert_eq!(replaced.name, Some(Some("cirros".to_string())));
+    assert_eq!(replaced.disk_format, Some(Some("raw".to_string())));
+    assert_eq!(replaced.container_format, Some(Some("bare".to_string())));
+    assert_eq!(replaced.set_properties.get("custom_num").map(String::as_str), Some("42"));
+    assert_eq!(replaced.set_properties.get("custom_bool").map(String::as_str), Some("true"));
+
+    for non_removable in ["visibility", "protected", "min_disk", "min_ram", "owner", "os_hidden"] {
+        assert_eq!(
+            apply_json_patch(&[json!({ "op": "remove", "path": format!("/{non_removable}") })])
+                .expect_err("removing non-nullable core field must fail")
+                .status,
+            StatusCode::BAD_REQUEST,
+            "removing /{non_removable} should fail"
+        );
+    }
+
+    for bad_op in [
+        json!({ "path": "/name", "value": "x" }),
+        json!({ "op": "replace", "value": "x" }),
+        json!({ "op": "replace", "path": "/name" }),
+        json!({ "op": "move", "path": "/name" }),
+        json!({ "op": "replace", "path": "/name", "value": 123 }),
+        json!({ "op": "replace", "path": "/disk_format", "value": true }),
+        json!({ "op": "replace", "path": "/container_format", "value": [] }),
+    ] {
+        assert_eq!(
+            apply_json_patch(&[bad_op.clone()])
+                .expect_err("invalid patch op must fail")
+                .status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_op}"
+        );
+    }
 }
 
 #[test]
@@ -276,17 +317,41 @@ fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
         os_hash_value: Some("def".to_string()),
         properties,
         tags: vec!["prod".to_string()],
-        locations: vec![LocationView {
-            id: 1,
-            image_id: "img-42".to_string(),
-            value: "file:///images/img-42".to_string(),
-            created_at: dt,
-            updated_at: None,
-            deleted_at: None,
-            deleted: false,
-            meta_data: Some(r#"{"store":"file"}"#.to_string()),
-            status: "active".to_string(),
-        }],
+        locations: vec![
+            LocationView {
+                id: 1,
+                image_id: "img-42".to_string(),
+                value: "file:///images/img-42".to_string(),
+                created_at: dt,
+                updated_at: None,
+                deleted_at: None,
+                deleted: false,
+                meta_data: Some(r#"{"store":"file"}"#.to_string()),
+                status: "active".to_string(),
+            },
+            LocationView {
+                id: 2,
+                image_id: "img-42".to_string(),
+                value: "file:///images/img-42-dup".to_string(),
+                created_at: dt,
+                updated_at: None,
+                deleted_at: None,
+                deleted: false,
+                meta_data: Some(r#"{"store": "file"}"#.to_string()),
+                status: "active".to_string(),
+            },
+            LocationView {
+                id: 3,
+                image_id: "img-42".to_string(),
+                value: "rbd://images/img-42".to_string(),
+                created_at: dt,
+                updated_at: None,
+                deleted_at: None,
+                deleted: false,
+                meta_data: Some(r#"{"store": "rbd"}"#.to_string()),
+                status: "active".to_string(),
+            },
+        ],
     };
 
     let identity = AuthIdentity {
@@ -325,7 +390,7 @@ fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
     assert_eq!(hidden["updated_at"], "2026-12-24T12:34:56Z");
     assert_eq!(hidden["status"], "active", "custom property must not shadow core field");
     assert_eq!(hidden["os_distro"], "debian");
-    assert_eq!(hidden["stores"], "file");
+    assert_eq!(hidden["stores"], "file,rbd", "stores must deduplicate repeated store names");
     assert!(hidden.get("direct_url").is_none());
     assert!(hidden.get("locations").is_none());
 
@@ -333,7 +398,7 @@ fn auth_target_helpers_and_image_to_json_preserve_security_invariants() {
     assert_eq!(shown["direct_url"], "file:///images/img-42");
     assert_eq!(shown["locations"][0]["url"], "file:///images/img-42");
     assert_eq!(shown["locations"][0]["metadata"]["store"], "file");
-    assert_eq!(shown["stores"], "file");
+    assert_eq!(shown["stores"], "file,rbd");
 }
 
 #[tokio::test]
@@ -365,21 +430,34 @@ async fn upload_and_stage_routes_allow_bodies_over_2mib() {
 async fn patch_enforces_openstack_json_patch_content_type() {
     let app = test_app(GlanceConfig::default());
 
-    for bad_ct in ["application/json", "text/plain"] {
-        let req = Request::builder()
+    for bad_ct in [
+        Some("application/json"),
+        Some("application/json-patch+json"),
+        Some("text/plain"),
+        Some(""),
+        None,
+    ] {
+        let mut builder = Request::builder()
             .method(Method::PATCH)
             .uri("/v2/images/img-1")
-            .header("X-Auth-Token", "admin-token")
-            .header(header::CONTENT_TYPE, bad_ct)
-            .body(Body::from("[]"))
-            .unwrap();
+            .header("X-Auth-Token", "admin-token");
+        if let Some(ct) = bad_ct {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        let req = builder.body(Body::from("[]")).unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(
             resp.status(),
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected 415 for Content-Type: {bad_ct}"
+            "expected 415 for Content-Type: {bad_ct:?}"
         );
-        assert!(resp.headers().get("accept-patch").is_some());
+        let accept_patch = resp
+            .headers()
+            .get("accept-patch")
+            .and_then(|v| v.to_str().ok())
+            .expect("415 response must include Accept-Patch");
+        assert!(accept_patch.contains("v2.0-json-patch"));
+        assert!(accept_patch.contains("v2.1-json-patch"));
         assert!(
             resp.headers()
                 .get("x-openstack-request-id")
@@ -391,6 +469,7 @@ async fn patch_enforces_openstack_json_patch_content_type() {
     for ok_ct in [
         "application/openstack-images-v2.1-json-patch",
         "application/openstack-images-v2.0-json-patch; charset=utf-8",
+        "APPLICATION/OPENSTACK-IMAGES-V2.1-JSON-PATCH; charset=UTF-8",
     ] {
         let req = Request::builder()
             .method(Method::PATCH)
@@ -410,8 +489,8 @@ async fn patch_enforces_openstack_json_patch_content_type() {
 
 #[test]
 fn parse_byte_range_covers_valid_and_invalid_ranges() {
+    use axum::http::{HeaderMap, HeaderValue};
     use glance_api::handlers::image_data::{ByteRangeError, parse_byte_range};
-    use axum::http::HeaderMap;
 
     let make = |val: &str| {
         let mut h = HeaderMap::new();
@@ -421,29 +500,45 @@ fn parse_byte_range_covers_valid_and_invalid_ranges() {
 
     assert_eq!(parse_byte_range(&HeaderMap::new(), 100), Ok(None));
     assert_eq!(parse_byte_range(&make("items=0-5"), 100), Ok(None));
+    // Single-byte inclusive ranges (kills parsed_end < start -> <=)
+    assert_eq!(parse_byte_range(&make("bytes=0-0"), 1), Ok(Some((0, 0))));
+    assert_eq!(parse_byte_range(&make("bytes=0-0"), 10), Ok(Some((0, 0))));
+    assert_eq!(parse_byte_range(&make("bytes=5-5"), 10), Ok(Some((5, 5))));
+    assert_eq!(parse_byte_range(&make("bytes=0-15"), 16), Ok(Some((0, 15))));
     assert_eq!(parse_byte_range(&make("bytes=0-4"), 10), Ok(Some((0, 4))));
     assert_eq!(parse_byte_range(&make("bytes=5-"), 10), Ok(Some((5, 9))));
+    assert_eq!(parse_byte_range(&make("bytes=-10"), 10), Ok(Some((0, 9))));
     assert_eq!(parse_byte_range(&make("bytes=-3"), 10), Ok(Some((7, 9))));
     assert_eq!(parse_byte_range(&make("bytes=-50"), 10), Ok(Some((0, 9))));
     assert_eq!(parse_byte_range(&make("bytes=5-999"), 10), Ok(Some((5, 9))));
-    assert_eq!(
-        parse_byte_range(&make("bytes=10-12"), 10),
-        Err(ByteRangeError::NotSatisfiable)
-    );
-    assert_eq!(
-        parse_byte_range(&make("bytes=5-2"), 10),
-        Err(ByteRangeError::NotSatisfiable)
-    );
-    assert_eq!(
-        parse_byte_range(&make("bytes=-0"), 10),
-        Err(ByteRangeError::NotSatisfiable)
-    );
-    assert_eq!(
-        parse_byte_range(&make("bytes=0-1,3-4"), 10),
-        Err(ByteRangeError::NotSatisfiable)
-    );
+    for bad in [
+        "bytes=10-12",
+        "bytes=10-",
+        "bytes=10-5",
+        "bytes=5-2",
+        "bytes=-0",
+        "bytes=0-1,3-4",
+        "bytes=",
+        "bytes=-",
+        "bytes=0",
+        "bytes=abc-def",
+        "bytes=0-abc",
+        "bytes=-abc",
+    ] {
+        assert_eq!(
+            parse_byte_range(&make(bad), 10),
+            Err(ByteRangeError::NotSatisfiable),
+            "expected NotSatisfiable for Range: {bad}"
+        );
+    }
     assert_eq!(
         parse_byte_range(&make("bytes=0-0"), 0),
+        Err(ByteRangeError::NotSatisfiable)
+    );
+    let mut non_utf8 = HeaderMap::new();
+    non_utf8.insert(header::RANGE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+    assert_eq!(
+        parse_byte_range(&non_utf8, 10),
         Err(ByteRangeError::NotSatisfiable)
     );
 }

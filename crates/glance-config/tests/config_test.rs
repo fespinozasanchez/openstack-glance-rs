@@ -153,10 +153,13 @@ fn applies_env_overrides_via_lookup() {
     );
     env.insert("GLANCE_DATABASE_MAX_CONNECTIONS", "64");
     env.insert("GLANCE_CORS_ALLOWED_ORIGINS", "https://a.test, https://b.test");
-    env.insert("GLANCE_ENABLED_BACKENDS", "fast:rbd, archive:file");
-    env.insert("GLANCE_BACKEND_FAST_RBD_STORE_POOL", "nvme_images");
+    env.insert("GLANCE_ENABLED_BACKENDS", "fast-rbd.1:rbd, archive:file, web:http, obj:s3");
+    env.insert("GLANCE_BACKEND_FAST_RBD_1_RBD_STORE_POOL", "nvme_images");
+    env.insert("GLANCE_BACKEND_FAST_RBD_1_RBD_STORE_USER", "glance");
     env.insert("GLANCE_BACKEND_ARCHIVE_FILESYSTEM_STORE_DATADIR", "/srv/archive");
-    env.insert("GLANCE_DEFAULT_BACKEND", "fast");
+    env.insert("GLANCE_BACKEND_WEB_HTTP_ALLOW_PRIVATE_IPS", "true");
+    env.insert("GLANCE_BACKEND_OBJ_S3_STORE_BUCKET", "my-images");
+    env.insert("GLANCE_DEFAULT_BACKEND", "fast-rbd.1");
     env.insert("GLANCE_SHOW_IMAGE_DIRECT_URL", "true");
     env.insert("GLANCE_WORKER_ID", "env-worker");
 
@@ -175,13 +178,23 @@ fn applies_env_overrides_via_lookup() {
     assert_eq!(
         cfg.enabled_backends,
         vec![
-            ("fast".to_string(), "rbd".to_string()),
+            ("fast-rbd.1".to_string(), "rbd".to_string()),
             ("archive".to_string(), "file".to_string()),
+            ("web".to_string(), "http".to_string()),
+            ("obj".to_string(), "s3".to_string()),
         ]
     );
     assert_eq!(
-        cfg.backend_configs["fast"].get("rbd_store_pool").map(String::as_str),
+        cfg.backend_configs["fast-rbd.1"]
+            .get("rbd_store_pool")
+            .map(String::as_str),
         Some("nvme_images")
+    );
+    assert_eq!(
+        cfg.backend_configs["fast-rbd.1"]
+            .get("rbd_store_user")
+            .map(String::as_str),
+        Some("glance")
     );
     assert_eq!(
         cfg.backend_configs["archive"]
@@ -189,7 +202,19 @@ fn applies_env_overrides_via_lookup() {
             .map(String::as_str),
         Some("/srv/archive")
     );
-    assert_eq!(cfg.default_backend, "fast");
+    assert_eq!(
+        cfg.backend_configs["web"]
+            .get("http_allow_private_ips")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        cfg.backend_configs["obj"]
+            .get("s3_store_bucket")
+            .map(String::as_str),
+        Some("my-images")
+    );
+    assert_eq!(cfg.default_backend, "fast-rbd.1");
     assert!(cfg.show_image_direct_url);
     assert_eq!(cfg.worker_id, "env-worker");
 }
