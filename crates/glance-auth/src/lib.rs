@@ -40,11 +40,94 @@ pub enum AuthError {
     Backend(String),
 }
 
+/// Endpoint entry within a Keystone v3 service catalog entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogEndpoint {
+    /// Endpoint interface (`public`, `internal`, or `admin`).
+    pub interface: String,
+    /// Endpoint URL.
+    pub url: String,
+    /// Keystone v3 `region_id` field (preferred).
+    #[serde(default)]
+    pub region_id: Option<String>,
+    /// Legacy Keystone `region` field fallback.
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+/// Service entry within a Keystone v3 service catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogService {
+    /// Service type (e.g. `"image"`, `"volumev3"`, `"object-store"`).
+    #[serde(rename = "type")]
+    pub service_type: String,
+    /// Optional service name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Endpoints exposed by this service.
+    #[serde(default)]
+    pub endpoints: Vec<CatalogEndpoint>,
+}
+
+/// Extract a service endpoint URL from a Keystone v3 catalog.
+///
+/// Matches `service_type`, `region_id` (falling back to `region`), and
+/// `interface` case-insensitively, stripping any trailing slash from the URL.
+pub fn extract_catalog_endpoint(
+    catalog: &[CatalogService],
+    service_type: &str,
+    region_id: &str,
+    interface: &str,
+) -> Option<String> {
+    let want_type = service_type.trim();
+    let want_region = region_id.trim();
+    let want_iface = interface.trim();
+    if want_type.is_empty() || want_region.is_empty() || want_iface.is_empty() {
+        return None;
+    }
+
+    for svc in catalog {
+        if !svc.service_type.eq_ignore_ascii_case(want_type) {
+            continue;
+        }
+        for ep in &svc.endpoints {
+            let ep_region = ep
+                .region_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(ep.region.as_deref());
+            let region_matches = ep_region
+                .map(|r| r.trim().eq_ignore_ascii_case(want_region))
+                .unwrap_or(false);
+            if region_matches && ep.interface.trim().eq_ignore_ascii_case(want_iface) {
+                let url = ep.url.trim().trim_end_matches('/');
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Abstraction for validating bearer/subject tokens into an [`AuthIdentity`].
 #[async_trait]
 pub trait TokenValidator: Send + Sync {
     /// Validate `token` and return the associated [`AuthIdentity`].
     async fn validate(&self, token: &str) -> Result<AuthIdentity, AuthError>;
+
+    /// Look up an endpoint URL in the Keystone service catalog for `token`.
+    async fn lookup_catalog_endpoint(
+        &self,
+        _token: &str,
+        _service_type: &str,
+        _region_id: &str,
+        _interface: &str,
+    ) -> Result<Option<String>, AuthError> {
+        Err(AuthError::Backend(
+            "service catalog lookup is not supported by this token validator".to_string(),
+        ))
+    }
 }
 
 /// In-memory token validator backed by a static map, intended for tests.
@@ -185,6 +268,49 @@ impl TokenValidator for KeystoneHttpValidator {
             ))),
         }
     }
+
+    async fn lookup_catalog_endpoint(
+        &self,
+        token: &str,
+        service_type: &str,
+        region_id: &str,
+        interface: &str,
+    ) -> Result<Option<String>, AuthError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(AuthError::Unauthorized("empty token".to_string()));
+        }
+
+        let url = self.tokens_endpoint();
+        let resp = self
+            .client
+            .get(&url)
+            .header("X-Auth-Token", token)
+            .header("X-Subject-Token", token)
+            .send()
+            .await
+            .map_err(|e| AuthError::Backend(format!("Keystone catalog request failed: {e}")))?;
+
+        match resp.status() {
+            status if status.is_success() => {
+                let body: KeystoneTokenResponse = resp.json().await.map_err(|e| {
+                    AuthError::Backend(format!("failed to decode Keystone catalog response: {e}"))
+                })?;
+                Ok(extract_catalog_endpoint(
+                    &body.token.catalog,
+                    service_type,
+                    region_id,
+                    interface,
+                ))
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(
+                AuthError::Unauthorized(format!("Keystone rejected token ({})", resp.status())),
+            ),
+            status => Err(AuthError::Backend(format!(
+                "Keystone returned unexpected status {status}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +325,8 @@ struct KeystoneToken {
     #[serde(default)]
     roles: Vec<KeystoneRole>,
     system: Option<KeystoneSystem>,
+    #[serde(default)]
+    catalog: Vec<CatalogService>,
 }
 
 #[derive(Debug, Deserialize)]

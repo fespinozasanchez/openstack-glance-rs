@@ -134,3 +134,167 @@ async fn keystone_http_validator_parses_token_and_caches_result() {
 
     server.abort();
 }
+
+#[test]
+fn extract_catalog_endpoint_matches_type_region_and_interface() {
+    use glance_auth::{CatalogEndpoint, CatalogService, extract_catalog_endpoint};
+
+    let catalog = vec![
+        CatalogService {
+            service_type: "compute".to_string(),
+            name: Some("nova".to_string()),
+            endpoints: vec![CatalogEndpoint {
+                interface: "public".to_string(),
+                url: "https://compute.example.invalid/v2.1/".to_string(),
+                region_id: Some("RegionOne".to_string()),
+                region: None,
+            }],
+        },
+        CatalogService {
+            service_type: "image".to_string(),
+            name: Some("glance".to_string()),
+            endpoints: vec![
+                CatalogEndpoint {
+                    interface: "public".to_string(),
+                    url: "https://glance-r1.example.invalid:9292/".to_string(),
+                    region_id: Some("RegionOne".to_string()),
+                    region: None,
+                },
+                CatalogEndpoint {
+                    interface: "internal".to_string(),
+                    url: "https://glance-r2-int.example.invalid:9292/".to_string(),
+                    region_id: None,
+                    region: Some("RegionTwo".to_string()),
+                },
+                CatalogEndpoint {
+                    interface: "admin".to_string(),
+                    url: "   ".to_string(),
+                    region_id: Some("RegionTwo".to_string()),
+                    region: None,
+                },
+            ],
+        },
+    ];
+
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "image", "regionone", "PUBLIC").as_deref(),
+        Some("https://glance-r1.example.invalid:9292")
+    );
+    // Legacy `region` fallback
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "IMAGE", "RegionTwo", "internal").as_deref(),
+        Some("https://glance-r2-int.example.invalid:9292")
+    );
+    // Empty URL skipped
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "image", "RegionTwo", "admin"),
+        None
+    );
+    // Wrong region / interface / type
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "image", "RegionThree", "public"),
+        None
+    );
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "image", "RegionOne", "admin"),
+        None
+    );
+    assert_eq!(
+        extract_catalog_endpoint(&catalog, "volumev3", "RegionOne", "public"),
+        None
+    );
+    // Empty inputs fail closed
+    assert_eq!(extract_catalog_endpoint(&catalog, "", "RegionOne", "public"), None);
+    assert_eq!(extract_catalog_endpoint(&catalog, "image", "", "public"), None);
+    assert_eq!(extract_catalog_endpoint(&catalog, "image", "RegionOne", ""), None);
+}
+
+#[tokio::test]
+async fn keystone_http_validator_looks_up_catalog_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock keystone");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+
+            let (status, body) = if req.contains("cat-token") {
+                (
+                    "200 OK",
+                    r#"{
+                        "token": {
+                            "user": { "id": "u-1" },
+                            "roles": [ { "name": "member" } ],
+                            "catalog": [
+                                {
+                                    "type": "image",
+                                    "name": "glance",
+                                    "endpoints": [
+                                        {
+                                            "interface": "public",
+                                            "region_id": "RegionTwo",
+                                            "url": "https://glance-r2.example.invalid:9292/"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }"#,
+                )
+            } else {
+                ("401 Unauthorized", r#"{"error":{"message":"bad"}}"#)
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let validator = KeystoneHttpValidator::new(format!("http://{addr}"), None, 60)
+        .expect("build keystone validator");
+
+    let found = validator
+        .lookup_catalog_endpoint("cat-token", "image", "RegionTwo", "public")
+        .await
+        .expect("catalog lookup ok");
+    assert_eq!(
+        found.as_deref(),
+        Some("https://glance-r2.example.invalid:9292")
+    );
+
+    let missing = validator
+        .lookup_catalog_endpoint("cat-token", "image", "RegionMissing", "public")
+        .await
+        .expect("missing region returns Ok(None)");
+    assert_eq!(missing, None);
+
+    let unauth = validator
+        .lookup_catalog_endpoint("bad-token", "image", "RegionTwo", "public")
+        .await
+        .expect_err("bad token rejected");
+    assert!(matches!(unauth, AuthError::Unauthorized(_)));
+
+    let empty = validator
+        .lookup_catalog_endpoint("   ", "image", "RegionTwo", "public")
+        .await
+        .expect_err("empty token rejected");
+    assert!(matches!(empty, AuthError::Unauthorized(_)));
+
+    // StaticTokenValidator returns Err(Backend) by default
+    let static_val = StaticTokenValidator::new();
+    assert!(matches!(
+        static_val
+            .lookup_catalog_endpoint("tok", "image", "RegionOne", "public")
+            .await,
+        Err(AuthError::Backend(_))
+    ));
+
+    server.abort();
+}
