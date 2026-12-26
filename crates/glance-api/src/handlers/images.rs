@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use glance_db::images::{
     create_image as db_create_image, delete_image as db_delete_image, get_image as db_get_image,
-    list_images as db_list_images, set_image_data_meta, set_image_status, transition_image_status,
-    update_image as db_update_image,
+    list_images as db_list_images, mark_image_pending_delete, set_image_data_meta,
+    set_image_status, transition_image_status, update_image as db_update_image,
 };
 use glance_db::locations::{
     add_location, delete_location_by_store, list_locations, location_matches_store,
@@ -17,15 +17,81 @@ use glance_db::locations::{
 use glance_db::tasks::list_tasks_by_image;
 use glance_db::{ImageFilters, ImageView, NewImage, NewLocation, UpdateImage};
 use glance_notify::GlanceEvent;
-use glance_store::StoreError;
-use glance_store::{HttpStore, ImageStore};
+use glance_store::{
+    HttpStore, ImageStore, STREAM_CHANNEL_CAPACITY, StoreError, validate_http_uri_ssrf,
+    validate_image_id,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::auth::{authenticate, authorize, image_to_policy_target, owner_target};
+use crate::auth::{
+    X_AUTH_TOKEN, authenticate, authorize, identity_to_policy_ctx, image_to_policy_target,
+    owner_target,
+};
 use crate::error::ApiError;
+use crate::property_protections::PropertyOperation;
 use crate::state::AppState;
+
+/// Enforce a Glance numeric quota (`limit < 0` means unlimited).
+pub fn enforce_quota(attempted: usize, limit: i64, label: &str) -> Result<(), ApiError> {
+    if limit < 0 {
+        return Ok(());
+    }
+    if (attempted as i64) > limit {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{label} limit exceeded: attempted {attempted}, maximum {limit}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve and SSRF-validate a `glance-download` target URL from configured region endpoints.
+pub fn resolve_glance_download_url(
+    region_endpoints: &BTreeMap<String, String>,
+    region: &str,
+    image_id: &str,
+    allow_private: bool,
+) -> Result<String, ApiError> {
+    let region_trimmed = region.trim();
+    if region_trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "glance-download import requires non-empty method.glance_region",
+        ));
+    }
+    validate_image_id(image_id)?;
+    let endpoint = region_endpoints.get(region_trimmed).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "No Glance endpoint configured for glance-download region '{region_trimmed}'"
+        ))
+    })?;
+    let url = format!("{}/v2/images/{image_id}/file", endpoint.trim_end_matches('/'));
+    let _ = validate_http_uri_ssrf(&url, allow_private)?;
+    Ok(url)
+}
+
+fn filter_image_view_props(
+    state: &AppState,
+    identity: &glance_auth::AuthIdentity,
+    img: &ImageView,
+) -> ImageView {
+    if !state.property_protections.is_enabled() {
+        return img.clone();
+    }
+    let ctx = identity_to_policy_ctx(identity);
+    let mut cloned = img.clone();
+    cloned.properties = state
+        .property_protections
+        .filter_readable_properties(&img.properties, &ctx, &state.policy);
+    cloned
+}
+
+fn count_non_reserved_props(props: &BTreeMap<String, String>) -> usize {
+    props.keys().filter(|k| !k.starts_with("os_glance_")).count()
+}
 
 const OPENSTACK_IMAGE_IMPORT_METHODS: HeaderName =
     HeaderName::from_static("openstack-image-import-methods");
@@ -419,8 +485,9 @@ pub async fn list_images(
     let images: Vec<Value> = rows
         .iter()
         .map(|img| {
+            let filtered = filter_image_view_props(&state, &identity, img);
             image_to_json(
-                img,
+                &filtered,
                 state.config.show_image_direct_url,
                 state.config.show_multiple_locations,
             )
@@ -497,11 +564,29 @@ pub async fn create_image(
         .unwrap_or_default();
 
     let mut properties = BTreeMap::new();
+    let policy_ctx = identity_to_policy_ctx(&identity);
     for (k, v) in obj {
         if !CORE_IMAGE_FIELDS.contains(&k.as_str()) {
+            state.property_protections.enforce_property(
+                k,
+                PropertyOperation::Create,
+                &policy_ctx,
+                &state.policy,
+            )?;
             properties.insert(k.clone(), value_to_prop_string(v));
         }
     }
+
+    enforce_quota(
+        count_non_reserved_props(&properties),
+        state.config.image_property_quota,
+        "image_property_quota",
+    )?;
+    enforce_quota(
+        tags.len(),
+        state.config.image_tag_quota,
+        "image_tag_quota",
+    )?;
 
     let new_img = NewImage {
         id: id.clone(),
@@ -588,8 +673,9 @@ pub async fn get_image(
     authorize(&state, &identity, "get_image", &target)?;
 
     let etag = format!("\"{}\"", img.checksum.as_deref().unwrap_or(&img.id));
+    let filtered = filter_image_view_props(&state, &identity, &img);
     let body = image_to_json(
-        &img,
+        &filtered,
         state.config.show_image_direct_url,
         state.config.show_multiple_locations,
     );
@@ -632,6 +718,42 @@ pub async fn patch_image(
         }
     }
 
+    let policy_ctx = identity_to_policy_ctx(&identity);
+    for key in patch.set_properties.keys() {
+        let op = if existing.properties.contains_key(key) {
+            PropertyOperation::Update
+        } else {
+            PropertyOperation::Create
+        };
+        state
+            .property_protections
+            .enforce_property(key, op, &policy_ctx, &state.policy)?;
+    }
+    for key in &patch.remove_properties {
+        state.property_protections.enforce_property(
+            key,
+            PropertyOperation::Delete,
+            &policy_ctx,
+            &state.policy,
+        )?;
+    }
+
+    // Enforce image_property_quota on resulting property set
+    if !patch.set_properties.is_empty() {
+        let mut resulting = existing.properties.clone();
+        for key in &patch.remove_properties {
+            resulting.remove(key);
+        }
+        for (k, v) in &patch.set_properties {
+            resulting.insert(k.clone(), v.clone());
+        }
+        enforce_quota(
+            count_non_reserved_props(&resulting),
+            state.config.image_property_quota,
+            "image_property_quota",
+        )?;
+    }
+
     let updated = db_update_image(db.pool(), &image_id, &patch).await?;
 
     // Apply JSON Patch ops targeting /tags against the image_tags table (used by openstack CLI).
@@ -650,6 +772,11 @@ pub async fn patch_image(
                     .iter()
                     .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                     .collect();
+                enforce_quota(
+                    desired.len(),
+                    state.config.image_tag_quota,
+                    "image_tag_quota",
+                )?;
                 for old_tag in &existing.tags {
                     if !desired.contains(old_tag) {
                         let _ = glance_db::repositories::tags::delete_tag(
@@ -681,8 +808,9 @@ pub async fn patch_image(
     } else {
         updated
     };
+    let filtered_final = filter_image_view_props(&state, &identity, &final_img);
     let body = image_to_json(
-        &final_img,
+        &filtered_final,
         state.config.show_image_direct_url,
         state.config.show_multiple_locations,
     );
@@ -713,6 +841,18 @@ pub async fn delete_image(
         return Err(ApiError::forbidden(format!(
             "Image '{image_id}' is protected and cannot be deleted"
         )));
+    }
+
+    if state.config.delayed_delete {
+        mark_image_pending_delete(db.pool(), &image_id).await?;
+        state
+            .notifier
+            .publish(GlanceEvent {
+                event_type: "image.delete".to_string(),
+                payload: json!({ "id": image_id, "status": "pending_delete" }),
+            })
+            .await;
+        return Ok(StatusCode::NO_CONTENT);
     }
 
     for loc in &existing.locations {
@@ -786,6 +926,64 @@ pub struct ImportRequest {
 pub struct ImportMethod {
     name: String,
     uri: Option<String>,
+    glance_region: Option<String>,
+    glance_image_id: Option<String>,
+    #[allow(dead_code)]
+    glance_service_interface: Option<String>,
+}
+
+async fn stream_file_to_store(
+    store: &dyn ImageStore,
+    image_id: &str,
+    path: &std::path::Path,
+    max_size: u64,
+    hash_algo: &str,
+) -> Result<glance_store::StoredObject, ApiError> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Failed to stat staged image data: {e}")))?;
+    if max_size > 0 && meta.len() > max_size {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Imported image size {} exceeds configured limit {}",
+                meta.len(),
+                max_size
+            ),
+        ));
+    }
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Failed to open staged image data: {e}")))?;
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let path_owned = path.to_path_buf();
+    let pump = tokio::spawn(async move {
+        let mut buf = vec![0u8; glance_store::STREAM_CHUNK_SIZE];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(StoreError::Io(format!(
+                            "failed reading staged file '{}': {e}",
+                            path_owned.display()
+                        ))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    let res = store
+        .put_stream(image_id, rx, Some(meta.len()), max_size, hash_algo)
+        .await;
+    let _ = pump.await;
+    res.map_err(ApiError::from)
 }
 
 /// `POST /v2/images/{id}/import` — interoperable image import (`202 Accepted`).
@@ -949,6 +1147,14 @@ pub async fn import_image(
             }
             "queued"
         }
+        "glance-download" => {
+            if req.method.glance_region.is_none() || req.method.glance_image_id.is_none() {
+                return Err(ApiError::bad_request(
+                    "glance-download import requires method.glance_region and method.glance_image_id",
+                ));
+            }
+            "queued"
+        }
         other => {
             return Err(ApiError::bad_request(format!(
                 "Unsupported import method '{other}'"
@@ -963,10 +1169,39 @@ pub async fn import_image(
         )));
     }
 
-    let target_store = if let Some(name) = req.stores.first() {
-        state.stores.get(name)?
+    // Resolve one or more target stores (supporting `all_stores: true`).
+    let requested_store_names: Vec<String> = if req.all_stores {
+        state
+            .stores
+            .list_stores()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    } else if !req.stores.is_empty() {
+        req.stores.clone()
     } else {
-        state.stores.default_store()?
+        vec![state.stores.default_store()?.name().to_string()]
+    };
+    let mut target_stores = Vec::with_capacity(requested_store_names.len());
+    for store_name in requested_store_names {
+        target_stores.push(state.stores.get(&store_name)?);
+    }
+    if target_stores.is_empty() {
+        return Err(ApiError::bad_request("No target store configured"));
+    }
+
+    // Pre-validate glance-download URL against SSRF guard before mutating status.
+    let glance_download_url = if req.method.name == "glance-download" {
+        let region = req.method.glance_region.as_deref().unwrap_or_default();
+        let remote_id = req.method.glance_image_id.as_deref().unwrap_or_default();
+        Some(resolve_glance_download_url(
+            &state.config.glance_region_endpoints,
+            region,
+            remote_id,
+            state.config.glance_download_allow_private_ips,
+        )?)
+    } else {
+        None
     };
 
     if !transition_image_status(db.pool(), &image_id, expected_from, "saving").await? {
@@ -975,30 +1210,115 @@ pub async fn import_image(
         )));
     }
 
-    let data_res: Result<bytes::Bytes, ApiError> = match req.method.name.as_str() {
+    let primary_store = target_stores[0].clone();
+    let stored_res: Result<glance_store::StoredObject, ApiError> = match req.method.name.as_str() {
         "glance-direct" => {
             let staging_path = std::path::PathBuf::from(&state.config.staging_dir).join(&image_id);
-            match tokio::fs::read(&staging_path).await {
-                Ok(bytes) => {
-                    if let Err(rm_err) = tokio::fs::remove_file(&staging_path).await {
-                        tracing::warn!(
-                            image_id = %image_id,
-                            path = %staging_path.display(),
-                            error = %rm_err,
-                            "failed to remove staged image file"
-                        );
+            let mut upload_path = staging_path.clone();
+            let mut converted_tmp: Option<std::path::PathBuf> = None;
+
+            if let Some(target_fmt) = state.config.image_conversion_output_format.as_deref()
+                && let Some(src_fmt) = img.disk_format.as_deref()
+            {
+                match state
+                    .converter
+                    .convert(
+                        &staging_path,
+                        src_fmt,
+                        target_fmt,
+                        state.config.image_size_cap,
+                    )
+                    .await
+                {
+                    Ok(conv) => {
+                        if conv.output_path != staging_path {
+                            converted_tmp = Some(conv.output_path.clone());
+                            upload_path = conv.output_path;
+                        }
+                        let mut conv_patch = UpdateImage::default();
+                        conv_patch.disk_format = Some(Some(conv.disk_format));
+                        conv_patch.container_format = Some(Some(conv.container_format));
+                        if conv.virtual_size > 0 {
+                            conv_patch.virtual_size = Some(conv.virtual_size as i64);
+                        }
+                        let _ = db_update_image(db.pool(), &image_id, &conv_patch).await;
                     }
-                    Ok(bytes::Bytes::from(bytes))
+                    Err(err) => {
+                        let _ = set_image_status(db.pool(), &image_id, expected_from).await;
+                        return Err(err);
+                    }
                 }
-                Err(e) => Err(ApiError::bad_request(format!(
-                    "Failed to read staged image data: {e}"
-                ))),
             }
+
+            let res = stream_file_to_store(
+                primary_store.as_ref(),
+                &image_id,
+                &upload_path,
+                state.config.image_size_cap,
+                &state.config.hashing_algorithm,
+            )
+            .await;
+
+            if let Err(rm_err) = tokio::fs::remove_file(&staging_path).await {
+                tracing::warn!(
+                    image_id = %image_id,
+                    path = %staging_path.display(),
+                    error = %rm_err,
+                    "failed to remove staged image file"
+                );
+            }
+            if let Some(tmp_path) = converted_tmp {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+            }
+            res
         }
         "web-download" => {
             let uri = req.method.uri.as_deref().unwrap_or_default();
             match HttpStore::new("web-download") {
-                Ok(http) => http.get(uri).await.map_err(ApiError::from),
+                Ok(http) => match http.get_stream(uri).await {
+                    Ok((rx, size_hint)) => primary_store
+                        .put_stream(
+                            &image_id,
+                            rx,
+                            size_hint,
+                            state.config.image_size_cap,
+                            &state.config.hashing_algorithm,
+                        )
+                        .await
+                        .map_err(ApiError::from),
+                    Err(e) => Err(e.into()),
+                },
+                Err(e) => Err(e.into()),
+            }
+        }
+        "glance-download" => {
+            let url = glance_download_url.as_deref().unwrap_or_default();
+            let caller_token = headers
+                .get(X_AUTH_TOKEN)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            match HttpStore::new_with_options(
+                "glance-download",
+                state.config.glance_download_allow_private_ips,
+            ) {
+                Ok(http) => {
+                    match http
+                        .get_stream_with_headers(url, &[("X-Auth-Token", caller_token)])
+                        .await
+                    {
+                        Ok((rx, size_hint)) => primary_store
+                            .put_stream(
+                                &image_id,
+                                rx,
+                                size_hint,
+                                state.config.image_size_cap,
+                                &state.config.hashing_algorithm,
+                            )
+                            .await
+                            .map_err(ApiError::from),
+                        Err(e) => Err(e.into()),
+                    }
+                }
                 Err(e) => Err(e.into()),
             }
         }
@@ -1007,45 +1327,10 @@ pub async fn import_image(
         ))),
     };
 
-    let data = match data_res {
-        Ok(d) => d,
-        Err(err) => {
-            if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
-                tracing::error!(
-                    image_id = %image_id,
-                    error = %revert_err,
-                    "failed to revert image status after import read error"
-                );
-            }
-            return Err(err);
-        }
-    };
-
-    if state.config.image_size_cap > 0 && data.len() as u64 > state.config.image_size_cap {
-        if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
-            tracing::error!(
-                image_id = %image_id,
-                error = %revert_err,
-                "failed to revert image status after import size cap violation"
-            );
-        }
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "Imported image size {} exceeds configured limit {}",
-                data.len(),
-                state.config.image_size_cap
-            ),
-        ));
-    }
-
-    let stored = match target_store
-        .put(&image_id, data, &state.config.hashing_algorithm)
-        .await
-    {
+    let stored = match stored_res {
         Ok(obj) => obj,
         Err(err) => {
-            tracing::error!(image_id = %image_id, error = %err, "store put failed during import; reverting status");
+            tracing::error!(image_id = %image_id, error = %err.explanation, "store upload failed during import; reverting status");
             if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
                 tracing::error!(
                     image_id = %image_id,
@@ -1053,30 +1338,66 @@ pub async fn import_image(
                     "failed to revert image status after import store error"
                 );
             }
-            return Err(err.into());
+            return Err(err);
         }
     };
 
-    let meta = json!({ "store": target_store.name() }).to_string();
-    if let Err(err) = add_location(
-        db.pool(),
-        &NewLocation {
-            image_id: image_id.clone(),
-            value: stored.uri.clone(),
-            meta_data: Some(meta),
-            status: "active".to_string(),
-        },
-    )
-    .await
-    {
-        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to record imported image location; cleaning up store object");
-        if let Err(del_err) = target_store.delete(&stored.uri).await {
-            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+    let mut uploaded_copies: Vec<(std::sync::Arc<dyn ImageStore>, String)> =
+        vec![(primary_store.clone(), stored.uri.clone())];
+
+    // Copy to any additional requested stores (multi-store / all_stores import).
+    for extra_store in &target_stores[1..] {
+        let (rx, size_hint) = match primary_store.get_stream(&stored.uri).await {
+            Ok(s) => s,
+            Err(err) => {
+                for (st, uri) in &uploaded_copies {
+                    let _ = st.delete(uri).await;
+                }
+                let _ = set_image_status(db.pool(), &image_id, expected_from).await;
+                return Err(err.into());
+            }
+        };
+        match extra_store
+            .put_stream(
+                &image_id,
+                rx,
+                size_hint,
+                state.config.image_size_cap,
+                &state.config.hashing_algorithm,
+            )
+            .await
+        {
+            Ok(copy_obj) => uploaded_copies.push((extra_store.clone(), copy_obj.uri)),
+            Err(err) => {
+                for (st, uri) in &uploaded_copies {
+                    let _ = st.delete(uri).await;
+                }
+                let _ = set_image_status(db.pool(), &image_id, expected_from).await;
+                return Err(err.into());
+            }
         }
-        if let Err(revert_err) = set_image_status(db.pool(), &image_id, expected_from).await {
-            tracing::error!(image_id = %image_id, error = %revert_err, "failed to revert image status");
+    }
+
+    for (store_ref, uri) in &uploaded_copies {
+        let meta = json!({ "store": store_ref.name() }).to_string();
+        if let Err(err) = add_location(
+            db.pool(),
+            &NewLocation {
+                image_id: image_id.clone(),
+                value: uri.clone(),
+                meta_data: Some(meta),
+                status: "active".to_string(),
+            },
+        )
+        .await
+        {
+            tracing::error!(image_id = %image_id, uri = %uri, error = %err, "failed to record imported image location; cleaning up store objects");
+            for (st, u) in &uploaded_copies {
+                let _ = st.delete(u).await;
+            }
+            let _ = set_image_status(db.pool(), &image_id, expected_from).await;
+            return Err(err.into());
         }
-        return Err(err.into());
     }
 
     if let Err(err) = set_image_data_meta(
@@ -1090,13 +1411,11 @@ pub async fn import_image(
     )
     .await
     {
-        tracing::error!(image_id = %image_id, uri = %stored.uri, error = %err, "failed to update imported image metadata; cleaning up store object");
-        if let Err(del_err) = target_store.delete(&stored.uri).await {
-            tracing::warn!(image_id = %image_id, uri = %stored.uri, error = %del_err, "failed to clean up orphaned store object");
+        tracing::error!(image_id = %image_id, error = %err, "failed to update imported image metadata; cleaning up store objects");
+        for (st, u) in &uploaded_copies {
+            let _ = st.delete(u).await;
         }
-        if let Err(revert_err) = set_image_status(db.pool(), &image_id, "killed").await {
-            tracing::error!(image_id = %image_id, error = %revert_err, "failed to mark image status as killed");
-        }
+        let _ = set_image_status(db.pool(), &image_id, "killed").await;
         return Err(err.into());
     }
 
@@ -1199,6 +1518,11 @@ pub async fn post_location(
         &identity,
         "set_image_location",
         &image_to_policy_target(&img, None),
+    )?;
+    enforce_quota(
+        img.locations.len() + 1,
+        state.config.image_location_quota,
+        "image_location_quota",
     )?;
 
     let loc = add_location(

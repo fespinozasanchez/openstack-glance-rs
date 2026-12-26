@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use glance_api::{AppState, build_app};
+use glance_api::{AppState, PropertyProtectionFormat, PropertyProtections, build_app};
 use glance_auth::{KeystoneHttpValidator, StaticTokenValidator, TokenValidator};
 use glance_config::GlanceConfig;
 use glance_db::GlanceStore;
-use glance_notify::LoggingPublisher;
+use glance_notify::{EventPublisher, LoggingPublisher, NoopPublisher, RabbitMqPublisher};
 use glance_policy::PolicyEnforcer;
 use glance_store::{
     CinderStore, FileStore, HttpStore, RbdCliStore, S3Store, StoreRegistry, SwiftStore,
@@ -108,7 +108,20 @@ fn build_store_registry(cfg: &GlanceConfig) -> StoreRegistry {
                     opt("swift_store_cacert").or_else(|| opt("ca_file")),
                     opt("swift_store_auth_token"),
                 ) {
-                    Ok(store) => registry.register(Arc::new(store)),
+                    Ok(mut store) => {
+                        if let (Some(sz), Some(cs)) = (
+                            opt_u64("swift_store_large_object_size"),
+                            opt_u64("swift_store_large_object_chunk_size"),
+                        ) {
+                            store = store.with_large_object_config(sz, cs);
+                        }
+                        store = store.with_keystone_scope(
+                            opt("swift_store_project_name"),
+                            opt("swift_store_project_domain_name"),
+                            opt("swift_store_user_domain_name"),
+                        );
+                        registry.register(Arc::new(store));
+                    }
                     Err(err) => {
                         tracing::warn!(backend = %name, error = %err, "failed to initialize swift store");
                     }
@@ -210,15 +223,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let policy = Arc::new(PolicyEnforcer::from_file(
+        cfg.policy_file.as_deref().map(Path::new),
+    )?);
+
+    let property_protections = if let Some(pp_path) = cfg.property_protection_file.as_deref() {
+        let fmt = PropertyProtectionFormat::parse(&cfg.property_protection_rule_format)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let pp = PropertyProtections::from_file(Path::new(pp_path), fmt)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        Arc::new(pp)
+    } else {
+        Arc::new(PropertyProtections::allow_all())
+    };
+
+    let notifier: Arc<dyn EventPublisher> = match cfg.notification_driver.as_deref() {
+        Some("noop") => Arc::new(NoopPublisher),
+        Some("log") => Arc::new(LoggingPublisher),
+        Some("messagingv2") | Some("messaging") => match cfg.transport_url.as_deref() {
+            Some(url) => Arc::new(RabbitMqPublisher::from_transport_url(
+                url,
+                cfg.notification_exchange.clone(),
+                cfg.notification_topics.clone(),
+                format!("image.{}", cfg.worker_id),
+            )),
+            None => {
+                tracing::warn!(
+                    "notification driver is messagingv2 but transport_url is unset; falling back to LoggingPublisher"
+                );
+                Arc::new(LoggingPublisher)
+            }
+        },
+        _ => match cfg.transport_url.as_deref() {
+            Some(url) => Arc::new(RabbitMqPublisher::from_transport_url(
+                url,
+                cfg.notification_exchange.clone(),
+                cfg.notification_topics.clone(),
+                format!("image.{}", cfg.worker_id),
+            )),
+            None => Arc::new(LoggingPublisher),
+        },
+    };
+
     let stores = Arc::new(build_store_registry(&cfg));
     let state = AppState::new(
         Arc::new(cfg.clone()),
         db,
         stores,
         validator,
-        Arc::new(PolicyEnforcer::new()),
-        Arc::new(LoggingPublisher),
-    );
+        policy,
+        notifier,
+    )
+    .with_property_protections(property_protections);
     let app = build_app(state);
 
     if let (Some(cert), Some(key)) = (&cfg.tls_cert_file, &cfg.tls_key_file) {

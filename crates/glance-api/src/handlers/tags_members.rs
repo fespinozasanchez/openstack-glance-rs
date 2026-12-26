@@ -49,6 +49,13 @@ pub async fn add_tag(
         "modify_image",
         &image_to_policy_target(&img, None),
     )?;
+    if !img.tags.contains(&tag) {
+        crate::handlers::images::enforce_quota(
+            img.tags.len() + 1,
+            state.config.image_tag_quota,
+            "image_tag_quota",
+        )?;
+    }
     db_add_tag(db.pool(), &image_id, &tag).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -121,6 +128,12 @@ pub async fn create_member(
         &identity,
         "add_member",
         &image_to_policy_target(&img, Some(req.member.clone())),
+    )?;
+    let existing_members = db_list_members(db.pool(), &image_id).await?;
+    crate::handlers::images::enforce_quota(
+        existing_members.len() + 1,
+        state.config.image_member_quota,
+        "image_member_quota",
     )?;
 
     let created = db_create_member(
