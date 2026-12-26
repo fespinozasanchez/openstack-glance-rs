@@ -19,8 +19,10 @@ axum-server = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+flate2 = { workspace = true }
 http-body = { workspace = true }
 regex = { workspace = true }
+reqwest = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

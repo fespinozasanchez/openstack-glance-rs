@@ -23,6 +23,7 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 http-body = "1"
 lapin = "2"
