@@ -8,6 +8,10 @@ license.workspace = true
 name = "glance-rs-manage"
 path = "src/main.rs"
 
+[lib]
+name = "glance_cli"
+path = "src/lib.rs"
+
 [dependencies]
 clap = { workspace = true }
 rustls = { workspace = true }
@@ -17,3 +21,8 @@ tokio = { workspace = true }
 
 glance-config = { workspace = true }
 glance-db = { workspace = true }
+glance-store = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+chrono = { workspace = true }

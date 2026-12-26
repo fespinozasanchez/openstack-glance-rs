@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use glance_cli::{ScrubReport, build_store_registry, scrub_image_locations};
 use glance_config::GlanceConfig;
 use glance_db::GlanceStore;
+use glance_db::images::{
+    check_schema_tables, list_pending_delete_images, mark_image_scrubbed, mark_location_scrubbed,
+    restore_pending_delete_image,
+};
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -31,6 +36,23 @@ enum Commands {
     Doctor,
     /// Connect to MariaDB/Galera and run `SELECT 1`.
     DbCheck,
+    /// Verify all 15 upstream Glance schema tables and report Alembic version.
+    DbSync,
+    /// Purge expired `pending_delete` images from configured stores (or restore one).
+    Scrubber {
+        /// Report actions without deleting backend objects or updating DB rows.
+        #[arg(long)]
+        dry_run: bool,
+        /// Override `[DEFAULT] scrub_time` (seconds).
+        #[arg(long)]
+        scrub_time: Option<u64>,
+        /// Maximum number of images to inspect per run.
+        #[arg(long, default_value_t = 1000)]
+        limit: i64,
+        /// Restore a `pending_delete` image back to `active` instead of scrubbing.
+        #[arg(long)]
+        restore: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -211,6 +233,160 @@ async fn main() -> ExitCode {
                     eprintln!("database ping failed: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        Commands::DbSync => {
+            let cfg = match load_config(cli.config.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("failed to load config: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if cfg.database_url.trim().is_empty() {
+                eprintln!("database_url is not configured");
+                return ExitCode::FAILURE;
+            }
+            let ca = cfg.database_ssl_ca.as_deref().map(Path::new);
+            let store = match GlanceStore::connect(
+                &cfg.database_url,
+                ca,
+                cfg.database_max_connections,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("database connection failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match check_schema_tables(store.pool()).await {
+                Ok((missing, version)) => {
+                    let ok = missing.is_empty();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": ok,
+                            "alembic_version": version,
+                            "missing_tables": missing,
+                        }))
+                        .unwrap_or_default()
+                    );
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("schema check failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Scrubber {
+            dry_run,
+            scrub_time,
+            limit,
+            restore,
+        } => {
+            let cfg = match load_config(cli.config.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("failed to load config: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if cfg.database_url.trim().is_empty() {
+                eprintln!("database_url is not configured");
+                return ExitCode::FAILURE;
+            }
+            let ca = cfg.database_ssl_ca.as_deref().map(Path::new);
+            let db = match GlanceStore::connect(
+                &cfg.database_url,
+                ca,
+                cfg.database_max_connections,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("database connection failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            if let Some(image_id) = restore {
+                match restore_pending_delete_image(db.pool(), &image_id).await {
+                    Ok(()) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "ok": true, "restored": image_id })
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("failed to restore image '{image_id}': {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+
+            let effective_scrub_time = scrub_time.unwrap_or(cfg.scrub_time);
+            let pending = match list_pending_delete_images(db.pool(), effective_scrub_time, limit).await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    eprintln!("failed to list pending_delete images: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let stores = build_store_registry(&cfg);
+            let mut report = ScrubReport {
+                dry_run,
+                scanned_images: pending.len(),
+                ..Default::default()
+            };
+
+            for (img, locs) in &pending {
+                let img_report = scrub_image_locations(&stores, &img.id, locs, dry_run).await;
+                if !dry_run {
+                    for loc_id in img_report
+                        .locations_deleted
+                        .iter()
+                        .chain(img_report.locations_missing.iter())
+                    {
+                        if let Err(e) = mark_location_scrubbed(db.pool(), &img.id, *loc_id).await {
+                            eprintln!(
+                                "failed marking location {loc_id} scrubbed for '{}': {e}",
+                                img.id
+                            );
+                        }
+                    }
+                    if img_report.finalized
+                        && let Err(e) = mark_image_scrubbed(db.pool(), &img.id).await
+                    {
+                        eprintln!("failed marking image '{}' scrubbed: {e}", img.id);
+                    }
+                }
+                if img_report.finalized {
+                    report.finalized_images += 1;
+                } else {
+                    report.failed_images += 1;
+                }
+                report.images.push(img_report);
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            if report.failed_images == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
     }
